@@ -1,0 +1,37 @@
+# Build VFD.COM, the vfd16 M1 feasibility prototype, and VFDTRACE.COM,
+# its investigation tool, with NASM.
+#   make          builds vfd.com and build/vfdtrace.com
+#   make test     tests them on GR-DOS in QEMU (tests/grdos.sh)
+#   make clean
+
+NASM ?= nasm
+VERSION := $(shell cat VERSION)
+
+# Test helpers, never part of a release (see each source's header).
+HELPERS = build/mbr.bin build/wrtest.com build/hold.com build/hostop.com \
+          build/bios13.com
+
+all: vfd.com build/vfdtrace.com
+
+vfd.com: vfd.asm VERSION
+	$(NASM) -f bin '-DVERSION="$(VERSION)"' -o $@ vfd.asm
+
+build/vfdtrace.com: tools/vfdtrace.asm
+	@mkdir -p build
+	$(NASM) -f bin -o $@ $<
+
+build/mbr.bin: tests/mbr.asm
+	@mkdir -p build
+	$(NASM) -f bin -o $@ $<
+
+build/%.com: tests/%.asm
+	@mkdir -p build
+	$(NASM) -f bin -o $@ $<
+
+test: vfd.com build/vfdtrace.com $(HELPERS)
+	sh tests/grdos.sh $(CURDIR)/vfd.com $(CURDIR)/build
+
+clean:
+	rm -f vfd.com build/vfdtrace.com $(HELPERS)
+
+.PHONY: all test clean

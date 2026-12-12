@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      # tests/grdos.sh downloads the GR-DOS release it boots, checked by
+      # SHA-256; it is cached per version of the script.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/grdos
+          key: grdos-${{ hashFiles('tests/grdos.sh') }}
+
+      - name: Install NASM, QEMU and the FAT tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm qemu-system-x86 mtools dosfstools
+
+      - name: Build
+        run: make
+
+      - name: Test on GR-DOS
+        run: make test

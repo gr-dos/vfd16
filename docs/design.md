@@ -1,0 +1,612 @@
+# vfd16 design decision record (M1)
+
+Status: **proposed** at the end of M1, for review before M2 commits to
+the production architecture. Revised after review of PR #2 (D9 to D11,
+"Protecting the image for the life of the mount", "Host coherence",
+"Direct BIOS access"). Everything marked *verified* was shown on GR-DOS
+(MS-DOS 4.00) in QEMU by `make test`: by `VFD.COM` with no floppy
+hardware, or by the test helpers and VFDTRACE where stated. The rest is
+analysis, with the milestone that will verify it.
+
+## Summary of decisions
+
+| # | Decision | Basis |
+|---|---|---|
+| D1 | A **resident program installed from the command line** that contains its own **block device driver**, and wires that driver into DOS by building a DPB and editing the CDS and the DPB chain. It is not a CONFIG.SYS `DEVICE=` driver, an INT 13h emulation or a redirector. | Verified |
+| D2 | **Actual A:/B:** by replacing a *phantom* floppy drive (A:/B: on IO.SYS's driver with no such drive in the BIOS), automatically. A letter with no drive is added. Replacing any other drive (a real floppy) only with an explicit option, which is not in the prototype. | Verified for phantom A:, phantom B:, new D: |
+| D3 | **Backing file read through the host drive's own block device driver**, using sector extents computed at the prompt. No INT 21h, INT 25h/26h or INT 13h from inside a DOS request. | Verified (read) |
+| D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (chooser) the directory entry and the FAT chain are re-checked through the host driver. | Verified at MOUNT; re-check is M4 |
+| D5 | **The chooser does no disk I/O.** It only records the image chosen. The switch happens at DOS's next media check, inside a DOS-serialized driver call, where using the host driver is known to be safe. | Analysis (M4 to M6) |
+| D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (1.44M, 360K, 720K) |
+| D7 | **Writes** (M7): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. A swap is refused while DOS has dirty buffers for the drive. | Analysis |
+| D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Prototype needs 3.10; tested on 4.00 only |
+| D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused. | Verified on GR-DOS: without SHARE nothing is protected, with SHARE everything tried was refused. VFD's part is M2 |
+| D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
+| D11 | **Writable mounts only on explicitly supported configurations** (S1 to S5 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after MOUNT's verify), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
+
+## Context and constraints
+
+From issue #1, the parts that drive the architecture:
+
+- Run an unmodified multi-disk text-mode installer, and change the
+  "inserted" image from a resident chooser **without leaving the
+  foreground program**. Silpheed's installer needs **writable** media.
+- Prefer **actual A:/B:**, especially on floppy-less nanite, where DOS
+  may already show a non-working A:.
+- Images stay on the fixed disk or CF, with no whole-image buffers. No
+  EMS/XMS, 386 or floppy hardware required. 8088 and DOS 2.0+ "where
+  feasible".
+- **No unsafe DOS re-entrancy**: no DOS calls from the keyboard
+  interrupt or from inside nested disk requests. Never use stale
+  extents. Never corrupt the host filesystem.
+
+## Architectures compared
+
+### A. CONFIG.SYS block device driver (`DEVICE=VFD.SYS`)
+
+DOS gives a `DEVICE=` block driver the **next free letters** (C:, D:,
+...), never A:. Getting A: needs the same CDS/DPB surgery as D1. Init
+runs before DOS can safely open files (DOS 2 to 4 allow only a few INT
+21h functions during driver init), so the image can't be found then. It
+also can't be installed or reconfigured without a reboot. It does have
+one advantage: it is present for the whole session, CONFIG.SYS
+included. **Rejected as the primary form.** It may come back later as a
+thin `.SYS` loader for the same resident code.
+
+### B. INT 13h interception before DOS starts
+
+Make the BIOS appear to have a floppy drive 0 (equipment word, INT 13h
+AH=08h/15h/16h with a change line), served from image sectors, so
+IO.SYS builds a genuine A:. The benefit is that **direct BIOS callers**
+(copy-protected installers, DISKCOPY, FORMAT) see the disk too. The
+costs:
+
+- it must run before DOS, from a boot-sector or ROM hook, with no
+  filesystem, so the image's sectors must be located with nothing but
+  BIOS calls and a configuration recorded in advance (a stale-extent
+  hazard);
+- a directory-based chooser has no DOS to enumerate with;
+- IO.SYS keeps its own BDS geometry and change-line state, which must
+  be fooled consistently;
+- it is BIOS-specific, and a hook alone does not make a DOS drive: IO.SYS
+  must find the drive at its init.
+
+**Rejected for the MVP.** A *hybrid*, an INT 13h hook on the virtual
+drive's unit added to D1 for direct BIOS callers, stays open in case an
+installer is found to use INT 13h directly. Finding that out is M2 work
+(see "Direct BIOS access").
+
+### C. Network redirector (INT 2Fh AH=11h)
+
+Gives a drive letter at the file level. VFD would have to implement the
+whole FAT filesystem on top of the image itself (open, read, write,
+find, directory updates), with redirector semantics that differ between
+DOS versions. The drive also looks like a network drive: no INT 25h/26h,
+and some installers check. **Rejected**: far more code, and a worse fit
+for "a floppy".
+
+### D. Resident block driver wired in at the prompt (chosen, D1)
+
+`VFD MOUNT` (an ordinary program) builds a DPB from the image's BPB
+(INT 21h AH=53h), puts it in DOS's DPB chain, points the drive's CDS
+entry at it, hooks INT 2Fh for its own installation check, and
+terminates and stays resident. DOS then calls VFD's strategy and
+interrupt routines like any block driver: media check, build BPB,
+read, write. This is SHSUFDRV's approach to drive letters (see
+[license-audit.md](license-audit.md)), extended to replace phantom
+drives. It has none of SHSUFDRV's DOS-within-DOS file access.
+
+What has to be set up, *verified* on MS-DOS 4.00:
+
+1. **CDS entry**: `X:\`, flags `in use`, `curdir_devptr` = our DPB,
+   `curdir_ID` = FFFFh, `curdir_end` = 2. The entry is 51h bytes on DOS
+   3.x and 58h on 4.0+.
+2. **DPB in the chain.** DOS looks drives up *by number* in the DPB
+   chain, not only through the CDS: FindNext rebuilds a CDS with
+   `InitCDS`, which calls `FIND_DPB` (`DOS/ISEARCH.ASM`,
+   `DOS/MACRO.ASM`). With the CDS alone, FindFirst worked and **FindNext
+   read the phantom drive**. DIR listed one file, or failed with
+   "General failure reading drive A". So VFD's DPB **replaces** the
+   phantom's DPB in the chain, or is appended for a new letter.
+3. **NUMIO** (list of lists +20h, the number of block drives):
+   `InitCDS` treats drives at or above it as free. It is raised to cover
+   a new letter. *Verified with D:.*
+4. `dpb_first_access` = FFh, so DOS's first access does a media check
+   and build BPB and rebuilds the DPB itself (`$SETDPB`).
+5. The device header has attribute 2000h (block device; the driver
+   supplies the media byte, so BUILD BPB gets no FAT read). It is not in
+   the device chain, because DOS reaches block drivers through DPBs.
+
+Everything replaced (the CDS entry, the old DPB and the link to it,
+NUMIO) is kept in the resident part for an unload to put back. Unload is
+M3 work.
+
+## Drive assignment (A:/B:)
+
+*Verified* on GR-DOS 0.08 under QEMU/SeaBIOS with no floppy drives
+(INT 11h = 4226h, bit 0 clear; INT 13h AH=08h/15h for drive 0 fail):
+
+- IO.SYS still creates A: and B:, on its own driver (units 0 and 1),
+  and **marks them in use**. Any access fails with "General failure
+  reading drive A". The MS-DOS 4.00 source intends to blank these CDS
+  entries on a floppy-less machine (`SYSINIT1.ASM`, `Fake_Floppy_Drv`,
+  for "Invalid drive specification"), but on this boot they are in use.
+  Why is not established (open question Q1). VFD handles both cases.
+- **Phantom rule** (`phantom` in `vfd.asm`): the drive is A: or B:; DOS
+  has a DPB for it whose unit equals the drive number and whose driver
+  is IO.SYS's (the same driver as the first DPB's); and the BIOS
+  equipment word reports fewer floppy drives than that number. Such a
+  drive is replaced without asking. This covers phantom A: with no
+  floppy, and phantom B: (the single-drive alias) beside a real A:. The
+  latter is how "B: alongside physical A:" works.
+- A letter with no CDS in use and no DPB is added (D: was *verified*).
+  It must be below LASTDRIVE.
+- **Anything else DOS uses is refused**: real floppies, hard disks,
+  SUBST/JOIN, network. Replacing a real drive needs an explicit option
+  and a restore path (M3).
+- **Direct BIOS callers** of a replaced A: still reach the BIOS (no
+  drive) unless the hybrid INT 13h hook is added. *Verified*: with A:
+  mounted and no floppy hardware, a direct INT 13h read of drive 0
+  fails, while INT 25h on A: reaches VFD (`tests/bios13.asm`). **No accidental
+  changes to unrelated drives**: only the one CDS entry, one chain link
+  and NUMIO change. The test checks C: with `fsck.fat` and checks the
+  images' cluster maps.
+
+## Backing-file access
+
+### Options
+
+| Option | Verdict |
+|---|---|
+| DOS within DOS: swap the SDA and call INT 21h read/write from the driver (SHSUFDRV) | **Rejected.** It depends on the DOS version, is unsafe whenever DOS is inside a critical section, and needs special cases (DR-DOS). Its author reports host corruption with writes. Not usable from keyboard context at all. |
+| INT 25h/26h from the driver | **Rejected.** It re-enters the DOS kernel while DOS is servicing the request that called us. |
+| INT 13h directly | **Rejected as primary.** It duplicates IO.SYS's partition, CHS/LBA and DMA handling, misses hosts served by a DOS driver rather than the BIOS, and conflicts with disk managers. |
+| **Call the host drive's block device driver** with VFD's own request header | **Chosen.** It is the same path DOS uses. IO.SYS handles CHS/LBA, DMA boundaries and 32-bit sectors (DOS 4 "huge" requests are used when the host sets attribute bit 1). It works for any local FAT block device. *Verified*: every sector DOS read from A:, and the whole-image check at MOUNT, went this way. |
+
+**Why it is safe.** DOS calls block drivers one at a time and never
+re-entrantly. VFD's driver is entered only from DOS (strategy and
+interrupt), and while VFD is serving a request DOS is not inside the
+host driver. VFD switches to its own 512-byte stack before calling it.
+The keyboard path never calls it (D5).
+
+### Locating the image (extents)
+
+At `VFD MOUNT`, running at the prompt where DOS calls are safe:
+
+1. `TRUENAME` the path. Flush DOS's dirty buffers (INT 21h AH=0Dh) so
+   the FAT and directory on disk are current.
+2. Open the image. Find its SFT entry (INT 2Fh AX=1220h, then 1216h).
+   Refuse devices and network files. Take the host drive, its DPB, the
+   first cluster and the size from the SFT.
+3. Check the size against the standard formats (160K to 2.88M), then
+   the BPB (D10), below.
+4. Follow the cluster chain in the host's FAT (FAT12 or FAT16, read
+   through the host driver), merging contiguous clusters into extents of
+   (host sector, count). Refuse a broken chain, a chain shorter than the
+   size, or more than 64 extents (*verified*: a 720K image in 7 extents
+   works).
+5. **Verify**: read the whole image through DOS and through the
+   extents, and compare. Mount nothing if they differ.
+6. From M2: keep the image open for the life of the mount (D9, below),
+   and flush and invalidate DOS's buffers (INT 21h AH=0Dh) after the
+   verify.
+
+**The BPB** (D10, *verified* in `make test`). A wrong BPB is never
+quietly replaced, because DOS would then read the disk with a layout
+its author did not write, and a writable mount would write it that way.
+
+| Boot sector | Result |
+|---|---|
+| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or above, FAT sectors > 0, the system area smaller than the disk) and whose total sectors equal the image's | Used, with hidden sectors cleared. |
+| The same, but inconsistent, or with a total that contradicts the size (fixture: a 1.44M image whose BPB says 2400 sectors) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
+| No BPB (bytes per sector not 512), and the image is 160K, 180K, 320K or 360K, and the first FAT sector starts with that format's media byte and FFh FFh: a **DOS 1 disk** (fixture: a 160K disk with the BPB zeroed) | Mounted with the format's standard BPB. |
+| No BPB, anything else (fixture: a 1.44M image whose bytes-per-sector field is damaged) | **Refused**: "no BPB in its boot sector, and not a DOS 1 disk". |
+
+A damaged bytes-per-sector field cannot be told from a missing BPB, so
+such a disk is checked as a possible DOS 1 disk and refused unless it
+passes that test. An override option for odd but readable disks (for
+example, a 1.2M disk with a 1.44M-sized image) is not planned; the image
+can be fixed on the host.
+
+**Filesystem constraints**: a local FAT12/FAT16 host with 512-byte
+sectors, through a DOS block driver; checked at MOUNT. Images are
+fixed-size and never extended. A compressed host (DoubleSpace, Stacker)
+is in principle served correctly because its driver presents logical
+sectors; this is untested. What keeps the extents valid after MOUNT is
+the next section.
+
+### Protecting the image for the life of the mount (D9)
+
+The extents are verified at MOUNT, but VFD uses them for as long as the
+image is mounted. If the image is deleted, truncated or replaced on the
+host after that, DOS may give its clusters to another file. A read-only
+mount would then serve another file's data. A writable mount would
+**corrupt the other file**. A rule in the documentation does not prevent
+this, so from M2 VFD enforces it.
+
+**The facts**, *verified* on GR-DOS 0.08 (MS-DOS 4.00) in `make test`.
+`tests/hold.asm` keeps a file open from a resident program, as VFD
+will. `tests/hostop.asm` then does one thing to it, with critical errors
+answered Fail:
+
+| The holder's mode | Operation on the held file | Without SHARE | With SHARE |
+|---|---|---|---|
+| deny write | delete (41h) | **deleted** | refused (error 2) |
+| deny write | delete through an FCB (13h) | **deleted** | refused |
+| deny write | rename (56h) | **renamed** | refused (error 5) |
+| deny write | create over it (3Ch): truncate | **truncated to 0** | refused (error 5) |
+| deny write | open for writing (3D01h): writes, extends | **opened** | refused (error 5) |
+| deny write | set read-only (4301h) | **changed** | refused (error 5) |
+| deny write | open for reading, compatibility mode (3D00h, as COPY does) | opened | refused (error 5) |
+| deny all | open for reading (3D00h) | opened | refused (error 5) |
+| compatibility | delete (41h) | **deleted** | refused (error 2) |
+
+In every SHARE case the file was afterwards byte-identical to the
+original, and in every no-SHARE case the change happened while the
+holder's handle stayed open. So:
+
+- **Without SHARE, an open handle protects nothing.** DOS 4 records
+  sharing modes but enforces none of them; delete and truncate free
+  the clusters under the open file.
+- **With SHARE, an open handle protects the file** from everything
+  that goes through DOS's file system: delete (handle and FCB), rename,
+  truncate, extend or overwrite, attribute changes, and any open that
+  could write. Reallocation of the image's clusters needs one of those
+  first, so it is prevented too.
+
+**The requirement for M2:**
+
+1. MOUNT opens the image and keeps it open, owned by VFD's resident
+   PSP. The first MOUNT is that PSP, and DOS does not close a TSR's
+   handles. A later MOUNT, from a new VFD process, switches to the
+   resident PSP (INT 21h AH=50h) to open the new image and close the old
+   one, so the handles never belong to a process that exits. One handle
+   per drive, from the resident PSP's 20-entry table, and one SFT entry
+   each (`FILES=`).
+2. Mode: read-only mounts **deny write** (3D20h), so the image can't be
+   changed but VFD's own MOUNT verify still works. Writable mounts open
+   read/write and **deny all** (3D12h; see "Writable media").
+3. **SHARE is required, and probed rather than trusted.** After opening,
+   MOUNT tries to open the image again for writing (3D01h), with its own
+   INT 24h handler answering Fail. If that succeeds, sharing is not
+   enforced: MOUNT closes both and **refuses**, saying to load SHARE.
+   The probe also covers a DOS with sharing built in, or a SHARE whose
+   installation check (INT 2Fh AX=1000h) can't be trusted. It writes
+   nothing: open mode 01h does not truncate, and a handle it does get is
+   closed unused.
+4. The extents are checked again at each insertion (D4), as a second
+   line of defense.
+5. EJECT, a swap and unload close the handle (from the resident PSP).
+
+**What this cannot prevent**, documented as unsupported while an image
+is mounted: tools that write the host disk below DOS's file system,
+such as CHKDSK /F, defragmenters, disk editors, FORMAT and SYS (INT 26h
+or INT 13h); and booting another system. Before mounting, the user can
+run CHKDSK without /F to check the host.
+
+**What it costs**: the host can't open a mounted image at all, even to
+COPY it (compatibility-mode opens are refused; see the table).
+EJECT first. Holding programs see a sharing violation, which DOS
+reports through INT 24h, so at the prompt the user gets "Sharing
+violation ... Abort, Retry, Fail?". SHARE itself takes conventional
+memory (measured in M2), and its lock table must
+have room (`/F:`).
+
+**The prototype does not do this yet**: `VFD.COM` closes the image
+after MOUNT, and depends on the user not touching it.
+
+### Directory catalog (chooser, M5)
+
+`VFD MOUNT A: C:\IMAGES\KQ4` (directory form) **pre-scans the directory
+at the prompt** with FindFirst/FindNext, which the issue accepts if
+documented. It keeps, per eligible image: the 8.3 name, size or format,
+first cluster, and the directory entry's location (sector and index).
+Extents are not kept for every image (see memory.md). A `VFD REFRESH`
+(or a re-mount) rescans. Images added on the host afterwards do not
+appear until then.
+
+When an image is chosen (D5), at the next media check the driver, in
+DOS-serialized context:
+
+1. re-reads the image's directory entry through the host driver, and
+   checks that the name, size and first cluster are as cataloged;
+2. walks its FAT chain through the host driver, rebuilding the extents
+   (the same code as MOUNT);
+3. on any mismatch, leaves the drive **empty** (not ready) and records
+   the reason for the chooser or STATUS to show, rather than serving
+   stale extents.
+
+The remaining hazard is DOS holding a newer FAT or directory sector in
+a dirty buffer, if the host was written through DOS since the last
+flush. Cataloged images are not yet open, so D9 does not cover them;
+the insertion re-check is their protection, and the M4 tests try it.
+Once inserted, an image is opened and protected as at MOUNT. The open
+happens at the next safe point at the prompt level (InDOS = 0), not
+from inside the driver.
+
+## Media change
+
+*Verified*:
+
+- MOUNT of another image (or EJECT) sets `changed`. The next media check
+  answers "changed" (FFh). MS-DOS 4 frees the drive's clean buffers,
+  calls BUILD BPB and rebuilds the DPB from the new BPB (`DOS/FAT.ASM`).
+  1.44M → 360K → 720K → 1.44M all listed and copied correctly, with no
+  stale FAT or directory data.
+- With no image, media check says "changed" and BUILD BPB and READ
+  return "not ready".
+- **Dirty buffers**: if DOS holds dirty buffers for the drive when told
+  "changed", MS-DOS 4 raises *invalid disk change* (`Disk_Chng_Err`).
+  Read-only media do not normally get dirty buffers. After a refused
+  write (create, with INT 24h answered Fail), DOS reported error 5, the
+  drive stayed usable, and a following image change worked. In that
+  test the program and VFD MOUNT had both called INT 21h AH=0Dh, which
+  flushes, ignoring errors, and so drops the unwritable buffer.
+
+The protocol from M4 on:
+
+- A swap takes effect only between requests, at a media check. A
+  multi-sector request is never split across images.
+- **Open handles**: DOS does not track them across a media change. A
+  file left open on the old disk reads the new disk's clusters, as with
+  a real floppy. Installers close their files before asking for the
+  next disk. VFD will not pretend otherwise. Option for M4: set device
+  attribute bit 11 and return the volume label from media check, so DOS
+  3+ can say "invalid disk change, insert volume X" for open files.
+- **Failed insertion** (missing, replaced or invalid image) leaves the
+  drive empty, never half-switched.
+- **Read errors** from the host driver are passed up with the host's
+  error code, so DOS's critical error handler shows them for the virtual
+  drive.
+
+## Writable media (M7)
+
+Not enabled in M1. The design to verify in M7:
+
+- `--rw` mounts only. Refuse if the image file is read-only. Otherwise
+  the drive reports write protect (*verified*).
+- **Writes**: WRITE (8) and WRITE+VERIFY (9) map image sectors to the
+  validated extents and call the host driver's WRITE. Synchronous: the
+  request completes when the host driver returns. Never allocate or
+  extend, and never write outside the extents. Bounds are checked per
+  request, as for reads.
+- **Host coherence**: below. A writable mount is offered only where
+  every condition in it holds.
+- **The virtual drive's dirty buffers** at swap time: the chooser
+  **refuses** (or defers with a message) to switch a writable drive
+  while DOS has dirty buffers for it, since switching would raise
+  invalid disk change or put the old disk's data on the new one. M7 must
+  decide how to detect this without calling DOS (inspecting DOS's buffer
+  list is version-specific). The fallback is to require the program to
+  be at a prompt or idle (InDOS = 0), then flush at the next safe point.
+- **Durability**: a write is on the host when the host driver returns
+  (modulo the host's own caches). No power-loss atomicity is claimed. A
+  torn multi-sector write can leave the image like a floppy pulled
+  mid-write. Use working copies of valuable images.
+- **Partial writes, media failures**: return the host's error with the
+  count done. Further writes are not retried automatically.
+- **The image's date and time** are not changed by in-place sector
+  writes. EJECT of a writable mount that wrote can set them through
+  its handle (INT 21h AX=5701h). Decide in M7.
+
+### Host coherence (D11)
+
+**Host filesystem integrity is a release blocker for `--rw`.** VFD
+writes image sectors around DOS's file system, by calling the host
+driver. Every copy of those sectors that something else could hold, and
+later write back or serve stale, has to be accounted for.
+
+**Approach.** A writable mount is allowed only on an explicitly
+**supported configuration**: one where every way a copy could arise is
+either excluded by a check VFD makes, or covered by an argument from
+how the configuration works, and where an M7 test (on scratch files)
+confirms it. Everything else is refused. VFD does **not** test
+coherence by writing to the user's image (a crash, power loss or failed
+restore would leave it changed), and no runtime coherence test
+authorizes a mount: one round trip through an unknown cache says nothing about other
+sectors, other operations or later in the mount. (D9's sharing check is
+different: it writes nothing, and it establishes a precondition, S4,
+whose guarantee comes from SHARE's documented and tested behavior.)
+
+**The supported configuration**, all five required, checked at every
+`--rw` MOUNT:
+
+| | Condition | Why it is needed | Checked by | Status |
+|---|---|---|---|---|
+| S1 | The DOS version is on VFD's tested list: at first MS-DOS 4.00 (GR-DOS) only. Others join after the M7 tests pass on them. | S5 relies on how that version's disk reset treats buffers, which differs between versions | INT 21h AH=30h, and the OEM byte | M7 |
+| S2 | The host drive's DPB points to **IO.SYS's own block driver** (the first DPB's, in IO.SYS's segment), as at boot: no driver-level cache, compressor or disk manager replaces it. | VFD calls that driver itself. Anything between DOS and the driver could hold sectors VFD does not see | Compare the driver address in the host DPB with the first DPB's, at MOUNT **and before every write**; if it has changed, writes fail with "write protect" and STATUS says why (reads go on through the DPB's driver) | Design (as the phantom rule's check); M7 test with a stub driver-level layer |
+| S3 | Below that driver, only INT 13h: nothing, or a cache or disk manager that hooks INT 13h. | Coherent **by construction**: every sector VFD reads or writes is read or written by IO.SYS's own code, with the same INT 13h calls it makes for DOS; whatever hooks INT 13h sees one stream and cannot tell them apart | Follows from S2 | Argument. M7 tests it with a write-back INT 13h cache built for the test (`tests/`) and with any freely redistributable cache; named products are listed as tested only after that |
+| S4 | No one else can open the image: VFD's read/write deny-all handle, SHARE enforced. | Excludes host DOS buffers dirtied by others, and others reading stale data | D9's probe (non-destructive) | Sharing *verified* (D9 table, deny-all row); M7 with writes |
+| S5 | DOS holds **no buffer for the image's sectors** when VFD first writes: the clean ones from MOUNT's verify are invalidated. | A clean buffer would serve stale data to a later DOS read, and is the only way DOS gets one (S4) | MOUNT calls INT 21h AH=0Dh after the verify. MS-DOS 4's `$DISK_RESET` calls `FlushBuf` with `FROM_DISK_RESET`, which writes every dirty buffer and then invalidates **every** buffer, clean ones too (`DOS/BUF.ASM`, "Zap") | From the MS-DOS 4.00 source; M7 tests it on GR-DOS with a scratch image |
+
+What the remaining places could hold, under S1 to S5:
+
+| Where | Why it is safe in the supported configuration |
+|---|---|
+| DOS's buffers for the host's FAT and directory sectors | VFD never writes those, and the image's chain can't change while it is open (D9) |
+| DOS's buffers for the **virtual** drive | Ordinary: DOS writes them back through VFD's WRITE. Swaps with dirty buffers are refused (above) |
+| FASTOPEN, and anything else above DOS that caches names | Holds no sector data. The insertion re-check reads through the host driver |
+| Write-behind in an S3 cache | Not a coherence issue (one stream); a durability one, documented |
+
+**Refused**, with a message saying which condition failed: any of S1 to
+S5 not met, the image not openable read/write deny-all (read-only
+attribute, open elsewhere), a host that is not a local FAT12/FAT16 block
+device with 512-byte sectors. Read-only mounts need only D9: they cannot
+damage the host.
+
+**Not supported, and not detectable**, so documented as unsupported
+with `--rw`: software that patches DOS's buffer handling or keeps its
+own sector cache while leaving the DPB alone (for example by patching
+IO.SYS's code in place). No such product is known; if one is found it
+is listed.
+
+**A diagnostic, not an authorization.** M7 adds a test helper (and
+possibly `VFD CHECK`) that creates a **scratch file** on the host drive,
+writes and reads it through the host driver and through DOS in
+patterns, and deletes it. It is used to evaluate a configuration before
+adding it to the supported list, and to report problems. It never
+touches an image and its result never enables `--rw`.
+
+**Assumptions about the user**, separate from the guarantees above, and
+documented: no host disk tools below DOS's file system while mounted
+(D9's list); a cache with write-behind is flushed (or the machine shut
+down cleanly) before power is cut, as for any write through DOS.
+
+## Direct BIOS access (Silpheed, installers)
+
+D1 serves DOS's requests for A:/B:. A program that calls the BIOS (INT
+13h) for the floppy itself goes around VFD, and on floppy-less hardware
+gets an error. *Verified*: with A: mounted and no floppy drive, a direct
+INT 13h read of drive 0 fails, while INT 25h on A: is served by VFD.
+Whether any target program does this decides whether D1 needs the
+hybrid INT 13h hook, so it is settled early (M2), not at M8.
+
+**Silpheed: verified** (December 2026; the procedure below, by hand,
+not in CI). The media: Silpheed version 2.2 for MS-DOS (Sierra/Game
+Arts, 1989), two 720K 3½" disks (image SHA-256 `b99b0ea0…` and
+`1e12248b…`, not in this repository). Working copies only; the
+originals were byte-identical afterwards.
+
+- **How it installs.** `INSTALL.EXE` (Microsoft C 1987) asks for the
+  graphics adapter, sound, joystick and drive type, **writes
+  `RESOURCE.CFG` in the current directory, which is the floppy**, then
+  runs `INSTGAME.BAT` with the target drive, the source drive (the
+  current one) and the graphics choice. That batch uses `SPACE`,
+  `GODIR`, `EXISTS` (small `.COM` helpers on the disk) and `COPY`. It
+  asks for disk 2 with `ECHO` and `PAUSE`, in a loop that checks for
+  `GDEMO.EGA` with `EXISTS`. The default saves (`*.SAV`) are copied by
+  the batch file, which settles the earlier inference from the saved-game
+  notes.
+- **Static check.** No program or driver on either disk contains an INT
+  13h, 25h, 26h or 40h instruction (`INSTALL.EXE`, `SIERRA.EXE`,
+  `S.EXE`, the three `.COM` helpers, the seven sound drivers). A few
+  `CD 13` bytes occur only in graphics data files.
+- **Trace with a real (emulated) floppy**, VFDTRACE on, full hard-disk
+  install with a swap to disk 2 through QEMU's monitor: INT 13h for the
+  floppy **548 reads and 4 writes, all from IO.SYS; 0 direct**; INT 25h
+  0, INT 26h 0; INT 21h file calls on A: 141. The writes changed two
+  sectors of disk 1: its root directory sector and `RESOURCE.CFG`'s data
+  sector (the file is opened for writing, AX=3D01h, and rewritten in
+  place). Disk 2 was not written.
+- **The game** (`SIERRA` from `C:\SIERRA\SILPHEED`, disk 2 left in A:)
+  up to and through its copy protection: **no floppy access of any
+  kind**. Its protection is a manual lookup ("type in the name of the
+  enemy shown below"), not a key disk; a wrong answer exits to DOS.
+- **The same install on VFD's virtual A:, no floppy hardware**: the same
+  sequence of DOS calls, and no INT 13h at all. Disk 1's 38 files
+  reached C: byte-identical, the image was unchanged and the host passed
+  `fsck.fat`. Two things stopped it, both expected and both already
+  planned: writing `RESOURCE.CFG` got "Write protect error writing drive
+  A" (several Fails, then `INSTALL` went on without saving, so a
+  configuration other than the disk's would be lost), and the batch's
+  "insert Disk 2" `PAUSE` cannot be answered by a VFD MOUNT at the
+  prompt, only by the chooser (M5).
+
+**Conclusion for Silpheed: D1 is sufficient; no hybrid INT 13h hook.**
+It needs **writable media** (M7) for one in-place file write on disk 1,
+and the **chooser** (M5) to change disks inside a `PAUSE`. Not traced:
+the "3½ floppy" play mode, in which `SIERRA.EXE` asks for disks itself,
+and play past the copy protection (saves go to the current directory,
+on C: after a hard-disk install). The static check covers both; M8
+repeats the trace for them.
+
+**The tool**: `tools/vfdtrace.asm`, VFDTRACE.COM. It stays resident,
+counts and logs, and passes every call on unchanged:
+
+- INT 13h for floppy drives, split by caller: a call whose return
+  address is in IO.SYS's code segment (that of DOS's first block driver)
+  is DOS's own disk access; any other is **direct**, and is logged with
+  its registers and return address;
+- INT 25h and INT 26h;
+- INT 21h file calls (by path or FCB) on A: or B:.
+
+*Verified* in `make test` on a boot with a real (emulated) floppy: DIR
+and COPY on A: appear as IO.SYS reads (19) and INT 21h calls, and
+BIOS13's direct read appears as one direct read with its return address.
+Limits: it must be loaded after any disk cache that hooks INT 13h; it
+does not see a program that calls the BIOS by a far call to a saved
+vector, or INT 40h directly; and it attributes calls by code segment,
+which a program loaded into IO.SYS's segment would confuse (none does).
+
+**The procedure** (M2, by hand, licensed media, disposable working
+copies only):
+
+1. Copy the original disks to images; never use the originals.
+2. Boot GR-DOS in QEMU with the images in a **real** emulated floppy
+   drive, VFDTRACE on, and run the installer (and the game once, for a
+   key-disk check). Swap images with QEMU's monitor (`change floppy0`).
+   DUMP after each disk.
+3. Repeat with VFD's virtual A: and no floppy drive. Compare the
+   results and the installed files.
+4. Record the counts, the direct calls and their callers in this
+   document, as verified.
+
+**The decision rule**: no direct INT 13h reads or writes of drive 0/1
+during install or play → D1 as is. Any → the hybrid hook is required.
+It would serve INT 13h AH=00h, 02h, 03h, 04h, 08h, 15h and 16h for the
+virtual drive's BIOS unit from the image through the host driver,
+**only when InDOS = 0 and no driver call is in progress** (else it
+returns "not ready"), and would also make the equipment word show the
+drive. Its re-entrancy and safety are then the M2 design question.
+
+## Chooser and hotkey (M5, M6)
+
+- INT 9 hook: on the configured make code with modifiers, consume it and
+  set *pending*. Nothing else happens in IRQ context. All other keys pass
+  through.
+- The chooser opens at a safe point: from the INT 16h hook when the
+  foreground polls the keyboard (as an installer waiting for "insert
+  disk 2" does), or from INT 28h or the timer when InDOS = 0. Never
+  while VFD's driver or INT 13h is busy (tracked with busy flags). It
+  reads keys through the original INT 16h.
+- Text modes only: check the mode in the BIOS data area. In graphics
+  modes, decline harmlessly (perhaps a beep) without touching video
+  memory.
+- It saves and restores the popup's screen area, the cursor shape and
+  position, the active page and the keyboard flags. It uses the
+  resident catalog only and does no disk I/O (D5).
+- **Default hotkey**: Ctrl+Alt+F12 needs a 101/102-key keyboard, and an
+  83-key XT keyboard has no F11/F12. Recommendation for M6: default to
+  Ctrl+Alt+F12 when the BIOS reports an enhanced keyboard (BDA 0496h
+  bit 4), and to Ctrl+Alt+F10 otherwise, with the key and modifiers
+  configurable. M6 decides after testing on XT and V20 hardware.
+
+## Minimum CPU and DOS
+
+- CPU: 8086/8088. `cpu 8086` in NASM rejects anything newer. Nothing
+  needs EMS, XMS or a 386.
+- DOS: **3.10+**. It needs the CDS (DOS 3.0's list of lists differs), the
+  SFT lookup through INT 2Fh AX=1220h/1216h, and TRUENAME (AH=60h). The
+  DPB and CDS layouts differ between 3.x and 4.0+, and the code handles
+  both (`cdssize`, `drvoff`). DOS 2.x has no CDS, so drive letters would
+  need a different mechanism. Out of scope unless asked for.
+- Tested on MS-DOS 4.00 (GR-DOS) only. MS-DOS 3.30 and 5.00 are in the
+  test plan "as feasible": they are not freely redistributable, so CI
+  cannot fetch them.
+
+## Blockers and risks
+
+No blocker was found for the MVP architecture. The risks, each with the
+milestone that settles it:
+
+| Risk | Milestone |
+|---|---|
+| The DOS 3.3/5.0 layouts (DPB, CDS, list of lists) are untested. | M2/M3: run the GR-DOS test steps on those DOSes outside CI. |
+| How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps. | M7 |
+| Lifetime protection depends on SHARE: its memory cost, and whether it is present on nanite's DOS. Without it, MOUNT is refused (D9). | M2 |
+| Host coherence for writes: each row of the table under "Host coherence" not yet verified. **Release blocker for `--rw`.** | M7 |
+| Installers that use INT 13h directly on A: would need the hybrid INT 13h hook. **Silpheed does not** (verified, "Direct BIOS access"). | M2: the same procedure for the Sierra installer |
+| Nanite's BIOS and DOS: is A: a phantom by the rule above (equipment word, IO.SYS unit)? | M3, on hardware |
+| Q1: why GR-DOS marks the floppy-less A: in use when MS-DOS 4.00's source intends to blank it. VFD handles both; matters only for documentation. | M3 |
+| The 64-extent cap per image, against real fragmentation on CF. | M2: measure; the error says to copy the image |
+
+## Open questions
+
+- Q1: the CDS state of floppy-less A:/B: on GR-DOS (above).
+- Q2: does anything (MEM, CHKDSK, FORMAT, DISKCOPY) need the device
+  header in the device chain? Adding it is cheap; decide in M3.
+- Q3: resolved by D9: yes, and SHARE is required.
+- Q4: is a read-only mount without SHARE ever acceptable, with an
+  explicit option that says it is unprotected? It can serve another
+  file's data, but can't damage the host. Default: refused. Decide in
+  M2.
