@@ -1,10 +1,12 @@
 # vfd16 design decision record (M1)
 
 Status: **proposed** at the end of M1, for review before M2 commits to
-the production architecture. Everything marked *verified* was shown by
-`VFD.COM` on GR-DOS (MS-DOS 4.00) in QEMU with no floppy hardware
-(`make test`). The rest is analysis, with the milestone that will
-verify it.
+the production architecture. Revised after review of PR #2 (D9 to D11,
+"Protecting the image for the life of the mount", "Host coherence",
+"Direct BIOS access"). Everything marked *verified* was shown on GR-DOS
+(MS-DOS 4.00) in QEMU by `make test`: by `VFD.COM` with no floppy
+hardware, or by the test helpers and VFDTRACE where stated. The rest is
+analysis, with the milestone that will verify it.
 
 ## Summary of decisions
 
@@ -18,6 +20,9 @@ verify it.
 | D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (1.44M, 360K, 720K) |
 | D7 | **Writes** (M7): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. A swap is refused while DOS has dirty buffers for the drive. | Analysis |
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Prototype needs 3.10; tested on 4.00 only |
+| D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused. | Verified on GR-DOS: without SHARE nothing is protected, with SHARE everything tried was refused. VFD's part is M2 |
+| D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
+| D11 | **Writable mounts only where host coherence is enforced** (D9's deny-all handle, a flushed and invalidated host buffer pool, a write-through probe at MOUNT), and refused otherwise. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
 
 ## Context and constraints
 
@@ -68,8 +73,8 @@ costs:
 
 **Rejected for the MVP.** A *hybrid*, an INT 13h hook on the virtual
 drive's unit added to D1 for direct BIOS callers, stays open in case an
-M8 installer is found to use INT 13h directly. Listed under open
-questions.
+installer is found to use INT 13h directly. Finding that out is M2 work
+(see "Direct BIOS access").
 
 ### C. Network redirector (INT 2Fh AH=11h)
 
@@ -140,7 +145,9 @@ M3 work.
   SUBST/JOIN, network. Replacing a real drive needs an explicit option
   and a restore path (M3).
 - **Direct BIOS callers** of a replaced A: still reach the BIOS (no
-  drive) unless the hybrid INT 13h hook is added. **No accidental
+  drive) unless the hybrid INT 13h hook is added. *Verified*: with A:
+  mounted and no floppy hardware, a direct INT 13h read of drive 0
+  fails, while INT 25h on A: reaches VFD (`tests/bios13.asm`). **No accidental
   changes to unrelated drives**: only the one CDS entry, one chain link
   and NUMIO change. The test checks C: with `fsck.fat` and checks the
   images' cluster maps.
@@ -171,9 +178,8 @@ At `VFD MOUNT`, running at the prompt where DOS calls are safe:
 2. Open the image. Find its SFT entry (INT 2Fh AX=1220h, then 1216h).
    Refuse devices and network files. Take the host drive, its DPB, the
    first cluster and the size from the SFT.
-3. Check the size against the standard formats (160K to 2.88M). Use
-   the boot sector's BPB if it matches the size, else the standard BPB
-   for the size.
+3. Check the size against the standard formats (160K to 2.88M), then
+   the BPB (D10), below.
 4. Follow the cluster chain in the host's FAT (FAT12 or FAT16, read
    through the host driver), merging contiguous clusters into extents of
    (host sector, count). Refuse a broken chain, a chain shorter than the
@@ -181,14 +187,111 @@ At `VFD MOUNT`, running at the prompt where DOS calls are safe:
    works).
 5. **Verify**: read the whole image through DOS and through the
    extents, and compare. Mount nothing if they differ.
+6. From M2: keep the image open for the life of the mount (D9, below),
+   and flush and invalidate DOS's buffers (INT 21h AH=0Dh) after the
+   verify.
 
-**Filesystem constraints** (documented, and checked where possible): a
-local FAT12/FAT16 host with 512-byte sectors, through a DOS block
-driver. The image is not to be moved, resized, defragmented or written
-through DOS on the host while it is mounted. Images are fixed-size and
-never extended. A compressed host (DoubleSpace, Stacker) is in
-principle served correctly because its driver presents logical
-sectors; this is untested.
+**The BPB** (D10, *verified* in `make test`). A wrong BPB is never
+quietly replaced, because DOS would then read the disk with a layout
+its author did not write, and a writable mount would write it that way.
+
+| Boot sector | Result |
+|---|---|
+| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or above, FAT sectors > 0, the system area smaller than the disk) and whose total sectors equal the image's | Used, with hidden sectors cleared. |
+| The same, but inconsistent, or with a total that contradicts the size (fixture: a 1.44M image whose BPB says 2400 sectors) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
+| No BPB (bytes per sector not 512), and the image is 160K, 180K, 320K or 360K, and the first FAT sector starts with that format's media byte and FFh FFh: a **DOS 1 disk** (fixture: a 160K disk with the BPB zeroed) | Mounted with the format's standard BPB. |
+| No BPB, anything else (fixture: a 1.44M image whose bytes-per-sector field is damaged) | **Refused**: "no BPB in its boot sector, and not a DOS 1 disk". |
+
+A damaged bytes-per-sector field cannot be told from a missing BPB, so
+such a disk is checked as a possible DOS 1 disk and refused unless it
+passes that test. An override option for odd but readable disks (for
+example, a 1.2M disk with a 1.44M-sized image) is not planned; the image
+can be fixed on the host.
+
+**Filesystem constraints**: a local FAT12/FAT16 host with 512-byte
+sectors, through a DOS block driver; checked at MOUNT. Images are
+fixed-size and never extended. A compressed host (DoubleSpace, Stacker)
+is in principle served correctly because its driver presents logical
+sectors; this is untested. What keeps the extents valid after MOUNT is
+the next section.
+
+### Protecting the image for the life of the mount (D9)
+
+The extents are verified at MOUNT, but VFD uses them for as long as the
+image is mounted. If the image is deleted, truncated or replaced on the
+host after that, DOS may give its clusters to another file. A read-only
+mount would then serve another file's data. A writable mount would
+**corrupt the other file**. A rule in the documentation does not prevent
+this, so from M2 VFD enforces it.
+
+**The facts**, *verified* on GR-DOS 0.08 (MS-DOS 4.00) in `make test`.
+`tests/hold.asm` keeps a file open from a resident program, as VFD
+will. `tests/hostop.asm` then does one thing to it, with critical errors
+answered Fail:
+
+| The holder's mode | Operation on the held file | Without SHARE | With SHARE |
+|---|---|---|---|
+| deny write | delete (41h) | **deleted** | refused (error 2) |
+| deny write | delete through an FCB (13h) | **deleted** | refused |
+| deny write | rename (56h) | **renamed** | refused (error 5) |
+| deny write | create over it (3Ch): truncate | **truncated to 0** | refused (error 5) |
+| deny write | open for writing (3D01h): writes, extends | **opened** | refused (error 5) |
+| deny write | set read-only (4301h) | **changed** | refused (error 5) |
+| deny write | open for reading, compatibility mode (3D00h, as COPY does) | opened | refused (error 5) |
+| deny all | open for reading (3D00h) | opened | refused (error 5) |
+| compatibility | delete (41h) | **deleted** | refused (error 2) |
+
+In every SHARE case the file was afterwards byte-identical to the
+original, and in every no-SHARE case the change happened while the
+holder's handle stayed open. So:
+
+- **Without SHARE, an open handle protects nothing.** DOS 4 records
+  sharing modes but enforces none of them; delete and truncate free
+  the clusters under the open file.
+- **With SHARE, an open handle protects the file** from everything
+  that goes through DOS's file system: delete (handle and FCB), rename,
+  truncate, extend or overwrite, attribute changes, and any open that
+  could write. Reallocation of the image's clusters needs one of those
+  first, so it is prevented too.
+
+**The requirement for M2:**
+
+1. MOUNT opens the image and keeps it open, owned by VFD's resident
+   PSP. The first MOUNT is that PSP, and DOS does not close a TSR's
+   handles. A later MOUNT, from a new VFD process, switches to the
+   resident PSP (INT 21h AH=50h) to open the new image and close the old
+   one, so the handles never belong to a process that exits. One handle
+   per drive, from the resident PSP's 20-entry table, and one SFT entry
+   each (`FILES=`).
+2. Mode: read-only mounts **deny write** (3D20h), so the image can't be
+   changed but VFD's own MOUNT verify still works. Writable mounts open
+   read/write and **deny all** (3D12h; see "Writable media").
+3. **SHARE is required, and probed rather than trusted.** After opening,
+   MOUNT tries to open the image again for writing (3D01h), with its own
+   INT 24h handler answering Fail. If that succeeds, sharing is not
+   enforced: MOUNT closes both and **refuses**, saying to load SHARE.
+   The probe also covers a DOS with sharing built in, or a SHARE whose
+   installation check (INT 2Fh AX=1000h) can't be trusted.
+4. The extents are checked again at each insertion (D4), as a second
+   line of defense.
+5. EJECT, a swap and unload close the handle (from the resident PSP).
+
+**What this cannot prevent**, documented as unsupported while an image
+is mounted: tools that write the host disk below DOS's file system,
+such as CHKDSK /F, defragmenters, disk editors, FORMAT and SYS (INT 26h
+or INT 13h); and booting another system. Before mounting, the user can
+run CHKDSK without /F to check the host.
+
+**What it costs**: the host can't open a mounted image at all, even to
+COPY it (compatibility-mode opens are refused; see the table).
+EJECT first. Holding programs see a sharing violation, which DOS
+reports through INT 24h, so at the prompt the user gets "Sharing
+violation ... Abort, Retry, Fail?". SHARE itself takes conventional
+memory (measured in M2), and its lock table must
+have room (`/F:`).
+
+**The prototype does not do this yet**: `VFD.COM` closes the image
+after MOUNT, and depends on the user not touching it.
 
 ### Directory catalog (chooser, M5)
 
@@ -213,7 +316,11 @@ DOS-serialized context:
 
 The remaining hazard is DOS holding a newer FAT or directory sector in
 a dirty buffer, if the host was written through DOS since the last
-flush. That violates the constraint above, and the M4 tests try it.
+flush. Cataloged images are not yet open, so D9 does not cover them;
+the insertion re-check is their protection, and the M4 tests try it.
+Once inserted, an image is opened and protected as at MOUNT. The open
+happens at the next safe point at the prompt level (InDOS = 0), not
+from inside the driver.
 
 ## Media change
 
@@ -261,12 +368,8 @@ Not enabled in M1. The design to verify in M7:
   request completes when the host driver returns. Never allocate or
   extend, and never write outside the extents. Bounds are checked per
   request, as for reads.
-- **Host coherence**: DOS's buffers for the *host* drive may hold
-  sectors of the image file only if the image was accessed through DOS
-  on the host, which is unsupported while mounted. MOUNT flushes first.
-  Write-behind caches below the host driver (SMARTDRV and the like) see
-  VFD's writes like any other. Flush them at swap, eject and unload
-  where they have an interface for it.
+- **Host coherence**: below. A writable mount is offered only where
+  every condition in it holds.
 - **The virtual drive's dirty buffers** at swap time: the chooser
   **refuses** (or defers with a message) to switch a writable drive
   while DOS has dirty buffers for it, since switching would raise
@@ -280,6 +383,94 @@ Not enabled in M1. The design to verify in M7:
   mid-write. Use working copies of valuable images.
 - **Partial writes, media failures**: return the host's error with the
   count done. Further writes are not retried automatically.
+- **The image's date and time** are not changed by in-place sector
+  writes. EJECT of a writable mount that wrote can set them through
+  its handle (INT 21h AX=5701h). Decide in M7.
+
+### Host coherence (D11)
+
+**Host filesystem integrity is a release blocker for `--rw`.** VFD
+writes image sectors around DOS's file system, by calling the host
+driver. Every copy of those sectors that something else could hold, and
+later write back or serve stale, has to be accounted for. Each row
+below says how it is *enforced*, and whether that is verified, read in
+the source, or still an assumption.
+
+| Where a copy of image sectors could be | Guarantee | Enforced by | Status |
+|---|---|---|---|
+| DOS's buffers for the **host** drive, dirty (someone wrote the image through DOS) | None can exist: no one else can open the image | D9: VFD's deny-all handle, SHARE probed | Sharing *verified* (table above, deny-all row); M7 test with writes |
+| DOS's buffers for the host drive, clean (the MOUNT verify read the image through DOS) | Dropped before the first write | MOUNT calls INT 21h AH=0Dh after the verify. MS-DOS 4's `$DISK_RESET` calls `FlushBuf` with `FROM_DISK_RESET`, which writes every dirty buffer and then invalidates **every** buffer, clean ones too (`DOS/BUF.ASM`, "Zap") | From the MS-DOS 4.00 source; M7 tests it on GR-DOS (a sector changed through VFD then read through a new DOS handle). DOS 3.3 and 5.0: by hand |
+| DOS's buffers for the host drive holding the host's FAT or directory sectors | Irrelevant: VFD never writes those; the image's chain can't change while it is open (D9) | D9 | Verified (no write to FAT/dir in the design) |
+| DOS's buffers for the **virtual** drive | Ordinary: DOS writes them back through VFD's WRITE, and VFD on to the host | DOS | M7 tests; swaps with dirty buffers are refused (below) |
+| A cache **below** the host driver: hooks INT 13h (SMARTDRV 4.x, PC-CACHE, most others) | Coherent by construction: VFD's reads and writes go through the host driver, then INT 13h, so through the cache, exactly like DOS's own | The access path (D3) | Analysis. M7 tests with a cache, if a freely redistributable one can be found |
+| A cache that **replaces the host driver** in the DPB (a driver-level cache loaded after VFD MOUNT) | VFD must not keep calling the old driver | VFD reads the driver address from the host DPB at every request, not once at MOUNT | Design change for M2 (the prototype caches it). M7 test: a stub cache that redirects the DPB |
+| A cache **above** DOS (FASTOPEN caches names and first clusters) | Irrelevant to sector data; the re-check at insertion reads the directory through the host driver, not through FASTOPEN | — | Analysis |
+| Write-behind in any cache | Not a coherence issue: every reader goes through the same cache. It is a durability issue | Documented | Analysis |
+| Anything not listed (an unknown cache with its own path, a host driver that caches internally and is bypassed somehow) | **Detected, then refused**: at a `--rw` MOUNT, VFD reads a sector of the image through the host driver, writes it back with one byte changed, reads it through its own DOS handle after INT 21h AH=0Dh, checks the change is there, then restores the original the same way. Any mismatch refuses the mount (after the restore) | The write probe | Design for M7 |
+
+**Refused**, with a message, for a writable mount: sharing not enforced
+(the D9 probe), the image not openable read/write deny-all (read-only
+attribute, already open elsewhere), a write probe that fails, a host
+that is not a local FAT12/FAT16 block device with 512-byte sectors.
+
+**Assumptions about the user**, separate from the guarantees above, and
+documented: no host disk tools below DOS's file system while mounted
+(D9's list); a cache with write-behind is flushed (or the machine shut
+down cleanly) before power is cut, as for any write through DOS.
+
+## Direct BIOS access (Silpheed, installers)
+
+D1 serves DOS's requests for A:/B:. A program that calls the BIOS (INT
+13h) for the floppy itself goes around VFD, and on floppy-less hardware
+gets an error. *Verified*: with A: mounted and no floppy drive, a direct
+INT 13h read of drive 0 fails, while INT 25h on A: is served by VFD.
+Whether any target program does this decides whether D1 needs the
+hybrid INT 13h hook, so it is settled early (M2), not at M8.
+
+**What is known.** No Silpheed media is available to this work. Notes
+on Silpheed's saved games say only that its default save file is
+"probably copied by the install batch files" (inferred, not verified).
+Batch files copying files would be DOS file access, which D1 serves.
+Nothing here is verified yet.
+
+**The tool**: `tools/vfdtrace.asm`, VFDTRACE.COM. It stays resident,
+counts and logs, and passes every call on unchanged:
+
+- INT 13h for floppy drives, split by caller: a call whose return
+  address is in IO.SYS's code segment (that of DOS's first block driver)
+  is DOS's own disk access; any other is **direct**, and is logged with
+  its registers and return address;
+- INT 25h and INT 26h;
+- INT 21h file calls (by path or FCB) on A: or B:.
+
+*Verified* in `make test` on a boot with a real (emulated) floppy: DIR
+and COPY on A: appear as IO.SYS reads (19) and INT 21h calls, and
+BIOS13's direct read appears as one direct read with its return address.
+Limits: it must be loaded after any disk cache that hooks INT 13h; it
+does not see a program that calls the BIOS by a far call to a saved
+vector, or INT 40h directly; and it attributes calls by code segment,
+which a program loaded into IO.SYS's segment would confuse (none does).
+
+**The procedure** (M2, by hand, licensed media, disposable working
+copies only):
+
+1. Copy the original disks to images; never use the originals.
+2. Boot GR-DOS in QEMU with the images in a **real** emulated floppy
+   drive, VFDTRACE on, and run the installer (and the game once, for a
+   key-disk check). Swap images with QEMU's monitor (`change floppy0`).
+   DUMP after each disk.
+3. Repeat with VFD's virtual A: and no floppy drive. Compare the
+   results and the installed files.
+4. Record the counts, the direct calls and their callers in this
+   document, as verified.
+
+**The decision rule**: no direct INT 13h reads or writes of drive 0/1
+during install or play → D1 as is. Any → the hybrid hook is required.
+It would serve INT 13h AH=00h, 02h, 03h, 04h, 08h, 15h and 16h for the
+virtual drive's BIOS unit from the image through the host driver,
+**only when InDOS = 0 and no driver call is in progress** (else it
+returns "not ready"), and would also make the equipment word show the
+drive. Its re-entrancy and safety are then the M2 design question.
 
 ## Chooser and hotkey (M5, M6)
 
@@ -325,7 +516,9 @@ milestone that settles it:
 |---|---|
 | The DOS 3.3/5.0 layouts (DPB, CDS, list of lists) are untested. | M2/M3: run the GR-DOS test steps on those DOSes outside CI. |
 | How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps. | M7 |
-| Installers that use INT 13h directly on A: (copy protection, Silpheed?) would need the hybrid INT 13h hook. | M8 investigation, early |
+| Lifetime protection depends on SHARE: its memory cost, and whether it is present on nanite's DOS. Without it, MOUNT is refused (D9). | M2 |
+| Host coherence for writes: each row of the table under "Host coherence" not yet verified. **Release blocker for `--rw`.** | M7 |
+| Installers that use INT 13h directly on A: (copy protection, Silpheed?) would need the hybrid INT 13h hook. | **M2**: VFDTRACE procedure, as soon as media is available |
 | Nanite's BIOS and DOS: is A: a phantom by the rule above (equipment word, IO.SYS unit)? | M3, on hardware |
 | Q1: why GR-DOS marks the floppy-less A: in use when MS-DOS 4.00's source intends to blank it. VFD handles both; matters only for documentation. | M3 |
 | The 64-extent cap per image, against real fragmentation on CF. | M2: measure; the error says to copy the image |
@@ -335,5 +528,8 @@ milestone that settles it:
 - Q1: the CDS state of floppy-less A:/B: on GR-DOS (above).
 - Q2: does anything (MEM, CHKDSK, FORMAT, DISKCOPY) need the device
   header in the device chain? Adding it is cheap; decide in M3.
-- Q3: should MOUNT keep the image open, for SHARE-based protection
-  against host-side writes, at the cost of a file handle per drive? M2.
+- Q3: resolved by D9: yes, and SHARE is required.
+- Q4: is a read-only mount without SHARE ever acceptable, with an
+  explicit option that says it is unprotected? It can serve another
+  file's data, but can't damage the host. Default: refused. Decide in
+  M2.

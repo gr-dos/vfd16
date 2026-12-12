@@ -958,8 +958,12 @@ fail_name:
 
 ; ----------------------------------------------------------------------
 ; image_geometry: check the image's size and take its BPB.  The size
-; must be a standard floppy's; the BPB is the boot sector's when that is
-; consistent with the size, else the standard one for the size.
+; must be a standard floppy's.  A boot sector with a BPB (512 bytes a
+; sector) must agree with that size and be self-consistent, and is
+; used; a contradictory or damaged one is refused.  A boot sector with
+; no BPB is accepted only for the DOS 1 formats (160K, 180K, 320K,
+; 360K) whose first FAT byte is the format's media byte, followed by
+; FFh FFh; their standard BPB is used.
 
 image_geometry:
         push cs
@@ -982,55 +986,88 @@ image_geometry:
         je .found
         add si, 25
         jmp .find
-.found: push si
-        mov di, bpb                     ; start from the standard BPB
-        mov cx, 25
-        rep movsb
-        pop si
-        ; the boot sector's, if it agrees
+.found: mov [stdbpb], si
+        ; the boot sector and the first FAT sector
         mov bx, [handle]
         mov dx, bootbuf
-        mov cx, 512
+        mov cx, 1024
         mov ah, 3Fh
         int 21h
         jc .badsize
-        cmp ax, 512
+        cmp ax, 1024
         jne .badsize
         mov si, bootbuf + 0Bh
-        cmp word [si], 512              ; bytes per sector
-        jne .std
+        cmp word [si], 512              ; a BPB, by its bytes per sector
+        jne .nobpb
         mov al, [si + 2]                ; sectors per cluster: 1, 2, ... 128
         test al, al
-        jz .std
+        jz .badbpb
         mov ah, al
         dec ah
         test al, ah
-        jnz .std
+        jnz .badbpb
         cmp word [si + 3], 0            ; reserved sectors
-        je .std
-        mov al, [si + 5]                ; FATs
+        je .badbpb
+        mov al, [si + 5]                ; FATs: 1 or 2
         dec al
         cmp al, 1
-        ja .std
-        cmp word [si + 6], 0            ; root entries
-        je .std
+        ja .badbpb
+        mov ax, [si + 6]                ; root entries: whole sectors
+        test ax, ax
+        jz .badbpb
+        test ax, 0Fh
+        jnz .badbpb
         mov ax, [imgsecs]
-        cmp [si + 8], ax                ; total sectors
-        jne .std
+        cmp [si + 8], ax                ; total sectors: the image's
+        jne .badbpb
         cmp byte [si + 0Ah], 0F0h       ; media
-        jb .std
-        cmp word [si + 0Bh], 0          ; FAT sectors
-        je .std
+        jb .badbpb
+        mov ax, [si + 0Bh]              ; FAT sectors
+        test ax, ax
+        jz .badbpb
+        ; reserved + FATs * FAT sectors + root sectors < total
+        mov cl, [si + 5]
+        xor ch, ch
+        mul cx
+        test dx, dx
+        jnz .badbpb
+        add ax, [si + 3]
+        jc .badbpb
+        mov dx, [si + 6]
+        mov cl, 4
+        shr dx, cl                      ; root sectors = entries / 16
+        add ax, dx
+        jc .badbpb
+        cmp ax, [imgsecs]
+        jae .badbpb
         mov di, bpb
         mov cx, 25
         rep movsb
-        mov word [bpb + 21], 0          ; no big total; hidden sectors 0
-        mov word [bpb + 23], 0
-        mov word [bpb + 17], 0
+        mov word [bpb + 17], 0          ; hidden sectors 0, no big total
         mov word [bpb + 19], 0
-.std:   ret
+        mov word [bpb + 21], 0
+        mov word [bpb + 23], 0
+        ret
+.nobpb: mov si, [stdbpb]
+        cmp word [si + 8], 720          ; DOS 1 formats: up to 360K
+        ja .badnobpb
+        mov al, [si + 10]               ; FAT starts media, FFh, FFh
+        cmp [bootbuf + 512], al
+        jne .badnobpb
+        cmp word [bootbuf + 513], 0FFFFh
+        jne .badnobpb
+        mov di, bpb
+        mov cx, 25
+        rep movsb
+        ret
 .badsize:
         mov dx, m_badsize
+        jmp fail_name_close
+.badbpb:
+        mov dx, m_badbpb
+        jmp fail_name_close
+.badnobpb:
+        mov dx, m_nobpb
         jmp fail_name_close
 
 fail_name_close:
@@ -1465,6 +1502,8 @@ m_notlocal: db 'the image must be on a local disk', 0
 m_selfhost: db 'the image cannot be on the drive it is put in', 0
 m_secsize: db 'the image must be on a disk of 512-byte sectors', 0
 m_badsize: db 'not a floppy image of a standard size', 0
+m_badbpb:  db 'its boot sector', 39, 's BPB is damaged or does not match its size', 0
+m_nobpb:   db 'no BPB in its boot sector, and not a DOS 1 disk', 0
 m_fragmented: db 'too fragmented (more than 64 pieces); copy it to defragment', 0
 m_badchain: db 'its clusters in the FAT do not match its size', 0
 m_readfat: db 'cannot read the FAT of the disk holding', 0
@@ -1500,6 +1539,7 @@ fsize:    resd 1
 hdpb:     resd 1
 cds:      resd 1
 cdsdpb:   resd 1
+stdbpb:   resw 1
 lol:      resd 1
 isphantom: resb 1
 spc:      resw 1
@@ -1516,7 +1556,7 @@ vcount:   resw 1
 numbuf:   resb 8
 drvbuf:   resb 3
 argbuf:   resb 130
-bootbuf:  resb 512
+bootbuf:  resb 1024                ; boot sector and first FAT sector
 fatbuf:   resb 1024
 bufa:     resb 4096
 bufb:     resb 4096

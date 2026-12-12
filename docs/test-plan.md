@@ -25,7 +25,9 @@ rather than blocking CI. Step N's exit status goes in `RN.TXT` and its
 output in `ON.TXT`, and both are checked on the host with mtools.
 Critical errors would stop the batch at an Abort/Retry/Fail prompt, so
 tests that expect one run under a helper that answers Fail
-(`tests/wrtest.asm`).
+(`tests/wrtest.asm`, `tests/hostop.asm`). Test helpers live in `tests/`
+and are never part of a release; VFDTRACE, an investigation tool for
+users and developers, is in `tools/`.
 
 ## Host-side checks after every boot
 
@@ -54,18 +56,44 @@ tests that expect one run under a helper that answers Fail
 - writes refused; the drive still works; an image change afterwards
   works;
 - one drive only; bad usage;
+- BPBs (D10): a DOS 1 160K disk with no BPB mounts and reads; a 1.44M
+  disk whose BPB contradicts its size, and one whose BPB is damaged,
+  are refused and the current disk stays;
+- around DOS: with A: mounted and no floppy, a direct INT 13h read of
+  drive 0 fails and INT 25h reaches VFD; VFDTRACE classifies both;
 - separate boots for phantom B: and a new letter D: (end of DPB chain,
   NUMIO raised);
+- lifetime protection facts (D9), two boots, about DOS rather than VFD:
+  a file held open (deny write, deny all, compatibility) is deleted,
+  renamed, truncated, opened for writing and made read-only without
+  SHARE; with SHARE every one of those, and an FCB delete, is refused
+  and the file is unchanged;
+- VFDTRACE on a boot with a real floppy: IO.SYS reads, a direct read
+  with its return address, INT 25h and INT 21h file calls counted;
 - resident size from `MEM /PROGRAM`.
 
 ### M2: safe read-only image access
 
 - The images of every standard size: 160K, 180K, 320K, 360K, 720K,
-  1.2M, 1.44M, 2.88M. Each has a boot-sector BPB. The pre-BPB 160K/180K
-  images have none and use the standard BPB.
-- Invalid images: a wrong size, a BPB contradicting the size, a zero
-  length, a directory instead of a file. Each refused, and nothing
-  mounted.
+  1.2M, 1.44M, 2.88M, each with a boot-sector BPB; and DOS 1 disks of
+  160K, 180K, 320K and 360K with none (standard BPB).
+- Invalid images, each refused with nothing mounted: a wrong size, a
+  zero length, a directory instead of a file; BPBs that contradict the
+  size (total sectors, and a FAT/root layout larger than the disk); each
+  field of the consistency check out of range; no BPB on a 720K+ size;
+  no BPB on a 360K whose FAT does not start with the media byte.
+- **Lifetime protection** (D9), with VFD keeping the image open: with
+  SHARE, delete, FCB delete, rename, truncate, open for writing,
+  attribute changes and COPY of a mounted image are all refused, from
+  the prompt and from a program; the image is byte-identical and its
+  cluster chain unchanged afterwards; after EJECT all of them work.
+  Without SHARE, MOUNT is refused (the probe). A second MOUNT from a new
+  VFD process, then that process exiting: the handle stays (owned by
+  the resident PSP). Many mounts and ejects: no handles or SFT entries
+  leak.
+- **Direct BIOS access**: the VFDTRACE procedure ("Direct BIOS access"
+  in design.md) on Silpheed's installer and a Sierra installer, as soon
+  as licensed media is available; the hybrid INT 13h decision recorded.
 - Fragmentation: 1, 2, 64 and 65 extents (refused). The host FAT12
   (small CF partition) and FAT16, below and above 32 MB (32-bit host
   sectors and DOS 4 "huge" requests).
@@ -139,8 +167,15 @@ tests that expect one run under a helper that answers Fail
 - Host write failures (fdimg16's `fault.asm` approach, with INT 13h
   faults injected on the host disk): errors reported, nothing written
   elsewhere.
-- Conflicting host access: the image opened on the host while mounted
-  writable.
+- **Host coherence** (D11), each row of design.md's table: after a
+  `--rw` MOUNT, the clean host buffers from the verify are gone (change
+  a sector through VFD, read it through a fresh DOS handle after EJECT);
+  conflicting host access (open, COPY, delete, rename) refused while
+  mounted writable; a stub driver-level cache installed after MOUNT
+  that redirects the host DPB, and VFD follows it; the write probe
+  refuses a stub cache that hides VFD's writes from DOS; a mount without
+  SHARE, on a read-only image, or with the image already open, refused.
+  `fsck.fat` on the host after every case.
 - Unrelated images, files and host metadata unchanged; image length and
   allocation unchanged.
 
@@ -152,5 +187,4 @@ tests that expect one run under a helper that answers Fail
   writes persist across disk changes.
 - Memory footprint (MEM) and read throughput recorded; an XT/V20 run
   where possible.
-- Whether any installer calls INT 13h directly on A: (logged by an INT
-  13h tracer). If so, decide on the hybrid INT 13h hook.
+- The VFDTRACE results from M2 confirmed on nanite.

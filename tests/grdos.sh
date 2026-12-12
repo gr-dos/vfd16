@@ -18,8 +18,9 @@
 # The GR-DOS release is downloaded once into build/grdos and checked
 # against the SHA-256 below.
 #
-# Usage: tests/grdos.sh [path/to/vfd.com [path/to/wrtest.com
-#                       [path/to/mbr.bin]]]
+# Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
+#   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
+#   bios13) and the tool vfdtrace, as .com files (default: build).
 # Environment: QEMU (default qemu-system-i386), KEEP=1 to keep the work
 #              directory.
 
@@ -32,14 +33,15 @@ GRDOS_URL=https://github.com/gr-dos/gr-dos/releases/download/v$GRDOS_VERSION/$GR
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 com=${1:-$top/vfd.com}
-wrtest=${2:-$top/build/wrtest.com}
-mbr=${3:-$top/build/mbr.bin}
+bld=${2:-$top/build}
+mbr=$bld/mbr.bin
 QEMU=${QEMU:-qemu-system-i386}
 
 for t in "$QEMU" curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.fat fsck.fat; do
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
-for f in "$com" "$wrtest" "$mbr"; do
+for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
+         "$bld/bios13.com" "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -174,7 +176,7 @@ dd if="$mbr" of=$hd bs=446 count=1 conv=notrunc 2>/dev/null
 # the first boot: from the GR-DOS floppy, to make C: bootable
 cp "$cache/$GRDOS_IMAGE" boot.img
 chmod u+w boot.img
-printf '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\noff\r\n' > autoexec.bat
+printf '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\ncopy a:\\share.exe c:\\ >nul\r\noff\r\n' > autoexec.bat
 printf '\260\000\346\364\315\040' > off.com
 mcopy -o -i boot.img autoexec.bat off.com :: || exit 2
 timeout 300 "$QEMU" -display none -no-reboot -m 4 \
@@ -192,7 +194,10 @@ check "first boot: SYS made C: bootable" \
 # the images
 #
 # disk1: 1.44M, with a nested directory; disk2: 360K, another format;
-# frag: 720K, stored on C: in pieces; bad: not a floppy size.
+# frag: 720K, stored on C: in pieces; bad: not a floppy size; pre160: a
+# DOS 1 160K disk, with no BPB in its boot sector; contra: a 1.44M disk
+# whose BPB says 2400 sectors (1.2M); damaged: a 1.44M disk whose BPB
+# says 4660 bytes a sector.
 
 head -c 30000 /dev/urandom > one.dat
 head -c 5000 /dev/urandom > two.dat
@@ -207,11 +212,21 @@ mcopy -i disk2.img only2.dat ::ONLY2.DAT || exit 2
 mformat -C -f 720 -v FRAG -i frag.img :: &&
 mcopy -i frag.img big.dat ::BIG.DAT || exit 2
 head -c 1000 /dev/urandom > bad.img
+mformat -C -f 160 -v PRE160 -i pre160.img :: &&
+mcopy -i pre160.img two.dat ::TWO.DAT || exit 2
+dd if=/dev/zero of=pre160.img bs=1 seek=11 count=19 conv=notrunc 2>/dev/null
+cp disk1.img contra.img
+printf '\140\011' | dd of=contra.img bs=1 seek=19 conv=notrunc 2>/dev/null
+cp disk1.img damaged.img
+printf '\064\022' | dd of=damaged.img bs=1 seek=11 conv=notrunc 2>/dev/null
 
 mmd -i "$hdp" ::IMAGES ::OUT || exit 2
 mcopy -i "$hdp" disk1.img ::IMAGES/DISK1.IMG &&
 mcopy -i "$hdp" disk2.img ::IMAGES/DISK2.IMG &&
-mcopy -i "$hdp" bad.img ::IMAGES/BAD.IMG || exit 2
+mcopy -i "$hdp" bad.img ::IMAGES/BAD.IMG &&
+mcopy -i "$hdp" pre160.img ::IMAGES/PRE160.IMG &&
+mcopy -i "$hdp" contra.img ::IMAGES/CONTRA.IMG &&
+mcopy -i "$hdp" damaged.img ::IMAGES/DAMAGED.IMG || exit 2
 # FRAG.IMG into the holes left by deleted files, so it is in pieces
 i=0
 while [ $i -lt 12 ]; do
@@ -280,13 +295,27 @@ mem /program >c:\o27.txt
 vfd mount a: c:\images\disk2.img >c:\o28.txt
 call rc 28
 dir a: >c:\o29.txt
+vfd mount a: c:\images\pre160.img >c:\o30.txt
+call rc 30
+copy a:\two.dat c:\out\two160.dat >c:\o31.txt
+vfd mount a: c:\images\contra.img >c:\o32.txt
+call rc 32
+vfd mount a: c:\images\damaged.img >c:\o33.txt
+call rc 33
+vfdtrace on >c:\o34.txt
+bios13 >c:\o35.txt
+vfdtrace dump >c:\o36.txt
 EOS
 rc_bat | crlf > rc.bat
 crlf < steps.txt > steps.bat
 printf '@echo off\r\npath c:\\\r\ncall steps.bat\r\noff\r\n' > autoexec.bat
-mcopy -o -i "$hdp" "$com" ::VFD.COM &&
-mcopy -o -i "$hdp" "$wrtest" ::WRTEST.COM &&
-mcopy -o -i "$hdp" rc.bat steps.bat autoexec.bat off.com :: || exit 2
+# FILES=30: the default 8 runs out when files are held open (below)
+printf 'FILES=30\r\n' > config.sys
+mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
+for h in wrtest hold hostop bios13 vfdtrace; do
+    mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
+done
+mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
 cp $hd before.img
 
 timeout 300 "$QEMU" -display none -no-reboot -m 4 \
@@ -358,6 +387,26 @@ rc 23 0
 says 23 "refused"
 says 24 "ONE      DAT"
 lacks 24 "NEW      TXT"
+# BPBs: a DOS 1 disk gets the standard one; a contradictory one is
+# refused; a damaged one (not 512 bytes a sector) counts as none, and a
+# 1.44M disk without one is refused; the disk in the drive stays
+rc 30 0
+says 30 "A: is C:\\IMAGES\\PRE160.IMG, 320 sectors in 1 extents"
+check "COPY from the DOS 1 disk" cmp -s OUT/TWO160.DAT two.dat
+rc 32 2
+says 32 "BPB is damaged or does not match its size"
+rc 33 2
+says 33 "no BPB in its boot sector, and not a DOS 1 disk"
+# around DOS: with no floppy drive, a direct INT 13h read of drive 0
+# fails while INT 25h reaches VFD; VFDTRACE sees the BIOS calls as
+# direct, and none from IO.SYS
+says 34 "VFDTRACE on"
+says 35 "int13 error"
+says 35 "int25 ok"
+says 36 "INT 13h floppy, from IO.SYS: read 0 write 0"
+says 36 "INT 13h floppy, direct: read 3"
+says 36 "INT 25h 1"
+says 36 "B AH=02 AL=01 DL=00 CX=0001 DX=0000 from"
 # a change after the refused write: DOS kept no dirty buffer for A:,
 # which would make it refuse the change ("invalid disk change")
 rc 28 0
@@ -388,13 +437,41 @@ dd if=$hd of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 
 # ------------------------------------------------------------------
+# bootc DIR [QEMU-FLOPPY-ARGS...]: boot a copy of the second boot's
+# disk (before.img) from C:, with DIR/steps.txt as its steps; then
+# fetch the results into DIR.  With no floppy arguments, QEMU has no
+# floppy drive.  The caller's checks then run in DIR.
+bootc() {
+    bd=$1
+    shift
+    [ $# -gt 0 ] || set -- -global isa-fdc.fdtypeA=none -global isa-fdc.fdtypeB=none
+    mkdir -p "$bd"
+    cp before.img "$bd/hd.img"
+    crlf < "$bd/steps.txt" > "$bd/steps.bat"
+    mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/steps.bat" :: || exit 2
+    timeout 300 "$QEMU" -display none -no-reboot -m 4 \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
+        "$@" \
+        -drive "file=$bd/hd.img,if=none,format=raw,id=hd0" \
+        -device "ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=$HD_CYLINDERS,heads=$HD_HEADS,secs=$HD_SECTORS" \
+        -boot c >"$bd/qemu.log" 2>&1
+    status=$?
+    check "$bd: QEMU exit status $status, expected 1 (OFF.COM)" [ "$status" -eq 1 ]
+    (
+        cd "$bd" || exit 2
+        mcopy -n -i "hd.img@@$HD_OFFSET" '::R*.TXT' '::O*.TXT' . 2>/dev/null
+        rm -rf OUT
+        mcopy -s -n -i "hd.img@@$HD_OFFSET" ::OUT . 2>/dev/null
+    )
+}
+
+# ------------------------------------------------------------------
 # Other drive letters, a boot each: B:, GR-DOS's other phantom floppy
 # (IO.SYS's unit 1), and D:, a letter DOS has no drive for, which VFD
 # adds at the end of DOS's chain of drives.
 
 for d in B D; do
     mkdir -p drv$d
-    cp before.img drv$d/hd.img
     cat > drv$d/steps.txt <<EOS
 vfd mount $d: c:\\images\\disk1.img >c:\\o1.txt
 call rc 1
@@ -404,30 +481,133 @@ vfd mount $d: c:\\images\\disk2.img >c:\\o4.txt
 call rc 4
 dir $d: >c:\\o5.txt
 EOS
-    crlf < drv$d/steps.txt > drv$d/steps.bat
-    mcopy -o -i "drv$d/hd.img@@$HD_OFFSET" drv$d/steps.bat :: || exit 2
-    timeout 300 "$QEMU" -display none -no-reboot -m 4 \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-        -global isa-fdc.fdtypeA=none -global isa-fdc.fdtypeB=none \
-        -drive "file=drv$d/hd.img,if=none,format=raw,id=hd0" \
-        -device "ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=$HD_CYLINDERS,heads=$HD_HEADS,secs=$HD_SECTORS" \
-        -boot c >drv$d/qemu.log 2>&1
-    status=$?
-    check "$d: QEMU exit status $status, expected 1 (OFF.COM)" [ "$status" -eq 1 ]
-    (
-        cd drv$d || exit 2
-        mcopy -n -i "hd.img@@$HD_OFFSET" '::R*.TXT' '::O*.TXT' . 2>/dev/null
-        mcopy -n -i "hd.img@@$HD_OFFSET" ::OUT/TWO.DAT . 2>/dev/null
-    )
+    bootc drv$d
     cd drv$d || exit 2
     rc 1 0
     says 1 "$d: is C:\\IMAGES\\DISK1.IMG"
     says 2 "DIR          <DIR>"
-    check "$d: COPY from a subdirectory" cmp -s TWO.DAT ../two.dat
+    check "$d: COPY from a subdirectory" cmp -s OUT/TWO.DAT ../two.dat
     rc 4 0
     says 5 "ONLY2    DAT"
     cd ..
 done
+
+# ------------------------------------------------------------------
+# Protecting a mounted image on the host (design.md, "Protecting the
+# image for the life of the mount").  The facts M2 builds on, about
+# DOS rather than VFD: HOLD keeps a copy of an image open, resident, as
+# VFD will (W deny write, A deny all, C compatibility); HOSTOP then
+# tries what could free or move its clusters.  Without SHARE, DOS
+# ignores the sharing modes and every operation succeeds; with SHARE,
+# every one is refused and the image is untouched.
+#
+#   H1 W delete    H2 W rename    H3 W create over (truncate)
+#   H4 W open for writing         H5 W make read-only
+#   H6 W open for reading (compatibility mode)
+#   H7 A open for reading         H8 C delete    H9 W FCB delete
+
+head -c 368640 /dev/urandom > held.img
+for v in noshare share; do
+    mkdir -p $v
+    {
+        [ $v = share ] && echo 'share >c:\o0.txt'
+        for h in 1:W 2:W 3:W 4:W 5:W 6:W 7:A 8:C 9:W; do
+            echo "hold ${h#*:} c:\\images\\h${h%:*}.img >c:\\o${h%:*}.txt"
+        done
+        echo 'hostop D c:\images\h1.img >c:\o11.txt'
+        echo 'hostop R c:\images\h2.img c:\images\h2x.img >c:\o12.txt'
+        echo 'hostop T c:\images\h3.img >c:\o13.txt'
+        echo 'hostop W c:\images\h4.img >c:\o14.txt'
+        echo 'hostop X c:\images\h5.img >c:\o15.txt'
+        echo 'hostop O c:\images\h6.img >c:\o16.txt'
+        echo 'hostop O c:\images\h7.img >c:\o17.txt'
+        echo 'hostop D c:\images\h8.img >c:\o18.txt'
+        echo 'hostop F c:\images\h9.img >c:\o19.txt'
+    } > $v/steps.txt
+    cp before.img $v.base.img
+    i=1
+    while [ $i -le 9 ]; do
+        mcopy -o -i "$v.base.img@@$HD_OFFSET" held.img "::IMAGES/H$i.IMG" || exit 2
+        i=$((i + 1))
+    done
+    mv before.img before.keep && mv $v.base.img before.img
+    bootc $v
+    mv before.keep before.img
+    cd $v || exit 2
+    i=1
+    while [ $i -le 9 ]; do
+        says $i "held"
+        i=$((i + 1))
+    done
+    present() { mdir -i "hd.img@@$HD_OFFSET" "::IMAGES/$1" >/dev/null 2>&1; }
+    same() {
+        rm -f got.img
+        mcopy -n -i "hd.img@@$HD_OFFSET" "::IMAGES/$1" got.img 2>/dev/null &&
+            cmp -s got.img ../held.img
+    }
+    readonly_() { mattrib -i "hd.img@@$HD_OFFSET" "::IMAGES/$1" | grep -q '^ *A* *R'; }
+    if [ $v = noshare ]; then
+        # the hazard: an open file is no protection
+        says 11 "ok"
+        check "no SHARE: a held image is deleted" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H1.IMG 2>/dev/null"
+        says 12 "ok"
+        check "no SHARE: a held image is renamed" present H2X.IMG
+        says 13 "ok"
+        check "no SHARE: a held image is truncated" \
+            sh -c "mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H3.IMG | grep -q ' 0 '"
+        says 14 "ok"
+        says 15 "ok"
+        check "no SHARE: a held image is made read-only" readonly_ H5.IMG
+        check "no SHARE: a held image is deleted through an FCB" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H9.IMG 2>/dev/null"
+    else
+        # (SHARE says nothing when it loads; the refusals show it did)
+        n=11
+        while [ $n -le 19 ]; do
+            says $n "error"
+            n=$((n + 1))
+        done
+        i=1
+        while [ $i -le 9 ]; do
+            check "SHARE: H$i.IMG is there and unchanged" same "H$i.IMG"
+            i=$((i + 1))
+        done
+        check "SHARE: H5.IMG is not made read-only" sh -c "! mattrib -i 'hd.img@@$HD_OFFSET' ::IMAGES/H5.IMG | grep -q '^ *A* *R'"
+        check "SHARE: no H2X.IMG" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H2X.IMG 2>/dev/null"
+    fi
+    cd ..
+done
+
+# ------------------------------------------------------------------
+# VFDTRACE on a real floppy drive: DOS's own access to A: reaches the
+# BIOS from IO.SYS; BIOS13's goes direct, and is logged with its
+# return address; INT 25h and the INT 21h file calls on A: are counted.
+
+cp disk1.img fl.img
+mkdir -p trace
+cat > trace/steps.txt <<'EOS'
+vfdtrace on >c:\o1.txt
+dir a: >c:\o2.txt
+copy a:\one.dat c:\out\one.dat >c:\o3.txt
+bios13 >c:\o4.txt
+vfdtrace dump >c:\o5.txt
+EOS
+bootc trace -drive "file=fl.img,if=floppy,index=0,format=raw"
+cd trace || exit 2
+says 1 "VFDTRACE on"
+says 2 "ONE      DAT"
+check "trace: COPY from the real floppy" cmp -s OUT/ONE.DAT ../one.dat
+says 4 "int13 ok"
+says 4 "int25 ok"
+check "trace: reads from IO.SYS counted" \
+    sh -c "tr -d '\r' < O5.TXT | grep -q 'from IO.SYS: read [1-9]'"
+says 5 "INT 13h floppy, direct: read 1 write 0"
+says 5 "INT 25h 1 INT 26h 0"
+check "trace: INT 21h file calls on A: counted" \
+    sh -c "tr -d '\r' < O5.TXT | grep -q 'INT 21h on A:/B: [1-9]'"
+says 5 "B AH=02 AL=01 DL=00 CX=0001 DX=0000 from"
+echo "VFDTRACE on a real floppy:"
+tr -d '\r' < O5.TXT 2>/dev/null | sed 's/^/    /' | head -8
+cd ..
 
 # ------------------------------------------------------------------
 

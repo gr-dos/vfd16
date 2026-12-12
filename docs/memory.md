@@ -32,7 +32,7 @@ the text-mode chooser:
 
 | Part | Bytes | Notes |
 |---|---:|---|
-| PSP | 256 | 0 if the resident part is moved down over it, or loaded as a `.SYS` |
+| PSP | 256 | kept: it owns the images' open handles (design.md, D9) |
 | Driver: media check, BPB, read, write, host calls | 900 | prototype's 577, plus write and per-unit dispatch |
 | Insertion: directory re-check and FAT walk through the host driver (D4, D5) | 400 | code; moved from the transient part |
 | Sector buffer for that walk | 512 | a FAT12 entry spanning two sectors is read in two steps |
@@ -45,6 +45,11 @@ the text-mode chooser:
 | Restore information (CDS, DPB link, NUMIO, vectors) | 2 × 100 + 32 | |
 | Stack | 512 | |
 | **Total** | **≈ 8.2 KB** | likely 6–9 KB depending on catalog and window size |
+
+Outside VFD: **SHARE** is required (D9), and takes its own conventional
+memory (measured in M2). Each mounted image holds one SFT entry
+(`FILES=`). A hybrid INT 13h hook, if "Direct BIOS access" finds it is
+needed, would add roughly 500 bytes.
 
 So about 2 KB to show feasibility, and 6 to 9 KB for the MVP. That is
 smaller than a typical DOS disk cache, and on a 640 KB nanite it leaves
