@@ -167,15 +167,30 @@ users and developers, is in `tools/`.
 - Host write failures (fdimg16's `fault.asm` approach, with INT 13h
   faults injected on the host disk): errors reported, nothing written
   elsewhere.
-- **Host coherence** (D11), each row of design.md's table: after a
-  `--rw` MOUNT, the clean host buffers from the verify are gone (change
-  a sector through VFD, read it through a fresh DOS handle after EJECT);
-  conflicting host access (open, COPY, delete, rename) refused while
-  mounted writable; a stub driver-level cache installed after MOUNT
-  that redirects the host DPB, and VFD follows it; the write probe
-  refuses a stub cache that hides VFD's writes from DOS; a mount without
-  SHARE, on a read-only image, or with the image already open, refused.
-  `fsck.fat` on the host after every case.
+- **Host coherence** (D11), each supported condition, on scratch
+  images only:
+  - S5: after a `--rw` MOUNT, the clean host buffers from the verify are
+    gone (change a sector through VFD, read it through a fresh DOS
+    handle after EJECT; and with many buffers, `BUFFERS=`, so they
+    would otherwise survive);
+  - S4: conflicting host access (open, COPY, delete, rename) refused
+    while mounted writable;
+  - S2: a stub driver-level layer in the host DPB, present at MOUNT:
+    refused; installed after MOUNT: writes fail with write protect,
+    reads go on, STATUS says why;
+  - S3: a write-back INT 13h cache built for the test, and any freely
+    redistributable cache: mixed DOS and VFD writes, then each image
+    and the host compared with the reference after the cache flushes;
+  - S1: an untested DOS version (faked version number): refused;
+  - a mount without SHARE, on a read-only image, or with the image
+    already open: refused;
+  - no case writes to the image before the first DOS write to the
+    virtual drive (the image is byte-identical after MOUNT and EJECT
+    with no writes);
+  - `fsck.fat` on the host after every case.
+- The scratch-file diagnostic, against the stub configurations above:
+  it reports the stub that hides writes, and changes nothing but its
+  own scratch file.
 - Unrelated images, files and host metadata unchanged; image length and
   allocation unchanged.
 
