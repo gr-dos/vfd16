@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -50,7 +50,8 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/vfdtrace.com"; do
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" \
+         "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -192,7 +193,7 @@ dd if="$mbr" of=$hd bs=446 count=1 conv=notrunc 2>/dev/null
 # the first boot: from the GR-DOS floppy, to make C: bootable
 cp "$cache/$GRDOS_IMAGE" boot.img
 chmod u+w boot.img
-printf '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\ncopy a:\\share.exe c:\\ >nul\r\noff\r\n' > autoexec.bat
+printf '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\ncopy a:\\share.exe c:\\ >nul\r\ncopy a:\\chkdsk.com c:\\ >nul\r\ncopy a:\\subst.exe c:\\ >nul\r\ncopy a:\\debug.com c:\\ >nul\r\noff\r\n' > autoexec.bat
 printf '\260\000\346\364\315\040' > off.com
 mcopy -o -i boot.img autoexec.bat off.com :: || exit 2
 timeout 300 "$QEMU" -display none -no-reboot -m 4 \
@@ -289,8 +290,21 @@ poke b_TOTAL.img 19 '\240\005'     # 1440 sectors, on a 720-sector disk
 # more, after the others (steps 52 on): a 360K disk whose FATs are of
 # 1 sector, too few for its 355 clusters; one with media byte F5h; and
 # a 2.88M disk of 1 sector a cluster and FATs of 17 sectors, room for
-# its 5710 clusters, but too many for FAT12
-bpbmore="FAT1 MEDF5 FAT16"
+# its 5710 clusters, but too many for FAT12; then geometries that are
+# not the format's (360K: 9 sectors a track, 2 heads): none, 0 sectors
+# a track, 0 heads, 256 heads and 265 sectors a track (low bytes 0 and
+# 9), 7 sectors a track (720 is no whole number of cylinders), and 18
+# sectors a track on 1 head (40 cylinders, but not a 360K disk's)
+bpbmore="FAT1 MEDF5 FAT16 SPT0 HEADS0 H256 SPT265 SPT7 S18H1"
+for c in SPT0 HEADS0 H256 SPT265 SPT7 S18H1; do
+    cp bpbbase.img "b_$c.img"
+done
+poke b_SPT0.img 24 '\000\000'
+poke b_HEADS0.img 26 '\000\000'
+poke b_H256.img 26 '\000\001'
+poke b_SPT265.img 24 '\011\001'
+poke b_SPT7.img 24 '\007\000'
+poke b_S18H1.img 24 '\022\000\001\000'
 cp bpbbase.img b_FAT1.img
 poke b_FAT1.img 22 '\001\000'
 cp bpbbase.img b_MEDF5.img
@@ -435,7 +449,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -557,8 +571,9 @@ done
 # which would make it refuse the change ("invalid disk change")
 rc 28 0
 says 29 "ONLY2    DAT"
-# one drive at a time; bad usage
-rc 25 2
+# a second drive, B:, GR-DOS's other phantom; bad usage
+rc 25 0
+says 25 "B: is C:\\IMAGES\\DISK2.IMG"
 rc 26 1
 says 26 "unrecognized command"
 # the memory it takes, as MEM sees it: what VFD said, rounded up to
@@ -626,6 +641,7 @@ bootc() {
 for d in B D; do
     mkdir -p drv$d
     cat > drv$d/steps.txt <<EOS
+dosdump c:\\out\\d0.txt
 vfd mount $d: c:\\images\\disk1.img >c:\\o1.txt
 call rc 1
 dir $d: >c:\\o2.txt
@@ -633,6 +649,14 @@ copy $d:\\dir\\two.dat c:\\out\\two.dat >c:\\o3.txt
 vfd mount $d: c:\\images\\disk2.img >c:\\o4.txt
 call rc 4
 dir $d: >c:\\o5.txt
+vfd mount f: c:\\images\\disk1.img >c:\\o6.txt
+call rc 6
+vfd mount e: c:\\images\\disk1.img >c:\\o7.txt
+call rc 7
+dir e: >c:\\o8.txt
+vfd >c:\\o9.txt
+vfd unload >c:\\o10.txt
+dosdump c:\\out\\d1.txt
 EOS
     bootc drv$d
     cd drv$d || exit 2
@@ -642,8 +666,394 @@ EOS
     check "$d: COPY from a subdirectory" cmp -s OUT/TWO.DAT ../two.dat
     rc 4 0
     says 5 "ONLY2    DAT"
+    # GR-DOS's LASTDRIVE is E:: F: is past it; E:, the last, is a
+    # second drive
+    rc 6 2
+    says 6 "drive letter beyond LASTDRIVE"
+    rc 7 0
+    says 7 "E: is C:\\IMAGES\\DISK1.IMG"
+    says 8 "ONE      DAT"
+    says 9 "$d: is C:\\IMAGES\\DISK2.IMG"
+    says 9 "E: is C:\\IMAGES\\DISK1.IMG"
+    # UNLOAD takes the added letters away again, and NUMIO back
+    says 10 "VFD unloaded"
+    check "$d: and E:: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D1.TXT
     cd ..
 done
+
+# ------------------------------------------------------------------
+# A: and B: together, and UNLOAD (M3).  DOSDUMP writes DOS's drive
+# tables (NUMIO, LASTDRIVE, INT 2Fh, every CDS entry and every DPB in
+# the chain) to a file: UNLOAD must put them back byte for byte, and
+# while VFD is attached only its own drives' entries may differ.
+#
+# samedrives A B: the dumps A and B (in OUT) agree but for the CDS
+# entries and DPBs of the drive letters given after them, and INT 2Fh
+samedrives() {
+    a=$1 b=$2
+    shift 2
+    pat='^INT2F'
+    for l in "$@"; do pat="$pat|^CDS $l |^DPB $l "; done
+    [ -s "OUT/$a" ] && [ -s "OUT/$b" ] &&
+        [ "$(grep -Ev "$pat" "OUT/$a")" = "$(grep -Ev "$pat" "OUT/$b")" ]
+}
+
+# No floppy drive: A: and B:, both phantoms, at once.
+mkdir -p twovd
+cat > twovd/steps.txt <<'EOS'
+dosdump c:\out\d0.txt
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+vfd mount b: c:\images\disk2.img >c:\o2.txt
+call rc 2
+vfd status >c:\o3.txt
+dir a: >c:\o4.txt
+dir b: >c:\o5.txt
+copy a:\one.dat c:\out\one.dat >nul
+copy b:\only2.dat c:\out\only2.dat >nul
+chkdsk a: >c:\o6.txt
+mem /program >c:\o7.txt
+dosdump c:\out\d1.txt
+vfd mount d: c:\images\disk1.img >c:\o8.txt
+call rc 8
+vfd eject b: >c:\o9.txt
+vfd status >c:\o10.txt
+a:
+vfd unload >c:\o11.txt
+call rc 11
+c:
+vfd unload >c:\o12.txt
+call rc 12
+vfd >c:\o13.txt
+dosdump c:\out\d2.txt
+mem /program >c:\o14.txt
+vfd mount b: c:\images\disk2.img >c:\o15.txt
+call rc 15
+dir b: >c:\o16.txt
+hold W b:\only2.dat >c:\o17.txt
+vfd unload >c:\o18.txt
+call rc 18
+vfd >c:\o19.txt
+EOS
+bootc twovd
+cd twovd || exit 2
+rc 1 0
+says 1 "A: is C:\\IMAGES\\DISK1.IMG"
+says 1 "VFD installed, resident"
+rc 2 0
+says 2 "B: is C:\\IMAGES\\DISK2.IMG"
+lacks 2 "installed"
+says 3 "A: is C:\\IMAGES\\DISK1.IMG"
+says 3 "B: is C:\\IMAGES\\DISK2.IMG"
+says 4 "ONE      DAT"
+says 5 "ONLY2    DAT"
+check "two drives: COPY from A:" cmp -s OUT/ONE.DAT ../one.dat
+check "two drives: COPY from B:" cmp -s OUT/ONLY2.DAT ../only2.dat
+says 6 "1457664 bytes total disk space"
+lacks 6 "rror"
+resbytes=$(tr -d '\r' < O1.TXT 2>/dev/null | sed -n 's/.*resident \([0-9]*\) bytes.*/\1/p')
+says 7 "VFD          $(printf '%06X' $(( (${resbytes:-0} + 15) / 16 * 16 )))     Program"
+check "two drives: only A: and B: changed in DOS's tables" samedrives D0.TXT D1.TXT A B
+rc 8 2
+says 8 "VFD serves two drives at most"
+says 9 "B: ejected"
+says 10 "A: is C:\\IMAGES\\DISK1.IMG"
+says 10 "B: is empty"
+rc 11 2
+says 11 "the current drive is A:"
+rc 12 0
+says 12 "VFD unloaded"
+says 13 "VFD is not installed"
+check "UNLOAD: DOS's drive tables as they were" cmp -s OUT/D0.TXT OUT/D2.TXT
+lacks 14 " VFD "
+rc 15 0
+says 15 "VFD installed"
+says 16 "ONLY2    DAT"
+says 17 "held"
+rc 18 2
+says 18 "files are open on B:"
+says 19 "B: is C:\\IMAGES\\DISK2.IMG"
+echo "UNLOAD: DOS's tables before VFD:"
+tr -d '\r' < OUT/D0.TXT 2>/dev/null | grep -E '^(NUMIO|INT2F|DPB)' | cut -c1-40 | sed 's/^/    /'
+cd ..
+
+# One real floppy drive: B:, the single-drive alias, is a phantom and
+# replaced; A:, real, is refused, and replaced only with --replace;
+# after UNLOAD, A: reads its own disk again, not the image's sectors
+# DOS still had in its buffers.  INT 2Fh hooked after VFD stops UNLOAD.
+head -c 3000 /dev/urandom > real.dat
+mformat -C -f 1440 -v REALA -i reala.img :: &&
+mcopy -i reala.img real.dat ::REAL.DAT || exit 2
+mformat -C -f 1440 -v REALB -i realb.img :: &&
+mcopy -i realb.img two.dat ::REALB.DAT || exit 2
+mkdir -p onefd
+cp reala.img onefd/fa.img
+cat > onefd/steps.txt <<'EOS'
+dir a: >c:\o1.txt
+dosdump c:\out\d0.txt
+vfd mount b: c:\images\disk1.img >c:\o2.txt
+call rc 2
+dir b: >c:\o3.txt
+dir a: >c:\o4.txt
+vfd mount a: c:\images\disk2.img >c:\o5.txt
+call rc 5
+vfd mount a: c:\images\disk2.img --replace >c:\o6.txt
+call rc 6
+vfd status >c:\o8.txt
+dosdump c:\out\d1.txt
+dir a: >c:\o7.txt
+bufs a: >c:\o17.txt
+vfd unload >c:\o9.txt
+call rc 9
+bufs a: >c:\o18.txt
+dir a: >c:\o10.txt
+copy a:\real.dat c:\out\real.dat >nul
+dosdump c:\out\d2.txt
+vfd mount b: c:\images\disk1.img >c:\o11.txt
+call rc 11
+fault 0 >nul
+vfd unload >c:\o12.txt
+call rc 12
+vfd >c:\o13.txt
+hold W a:\real.dat >c:\o14.txt
+vfd mount a: c:\images\disk2.img --replace >c:\o15.txt
+call rc 15
+vfd mount a: c:\images\disk2.img --bogus >c:\o16.txt
+call rc 16
+EOS
+# BUFFERS=99, and DIR A: just before UNLOAD: DOS still has the image's
+# directory in its buffers, under A:'s number, when the real A: is back
+cp before.img onefd.base.img
+printf 'FILES=30\r\nBUFFERS=99\r\n' > onefd/config.sys
+mcopy -o -i "onefd.base.img@@$HD_OFFSET" onefd/config.sys :: || exit 2
+BASE=onefd.base.img bootc onefd -drive "file=onefd/fa.img,if=floppy,index=0,format=raw" \
+    -global isa-fdc.fdtypeB=none
+rm -f onefd.base.img
+cd onefd || exit 2
+says 1 "REAL     DAT"
+rc 2 0
+says 2 "B: is C:\\IMAGES\\DISK1.IMG"
+says 3 "ONE      DAT"
+says 4 "REAL     DAT"
+rc 5 2
+says 5 "drive is in use by DOS"
+rc 6 0
+says 6 "A: is C:\\IMAGES\\DISK2.IMG"
+says 7 "ONLY2    DAT"
+lacks 7 "REAL     DAT"
+says 8 "A: is C:\\IMAGES\\DISK2.IMG"
+says 8 "B: is C:\\IMAGES\\DISK1.IMG"
+check "one floppy: only A: and B: changed in DOS's tables" samedrives D0.TXT D1.TXT A B
+rc 9 0
+# DOS had the image's sectors in buffers under A:'s number; UNLOAD
+# makes it drop them before the real A: is back
+check "before UNLOAD, DOS has A: (the image) in its buffers" \
+    sh -c "tr -d '\r' < O17.TXT | grep -q 'buffers for A: [1-9]'"
+says 18 "buffers for A: 0"
+says 10 "REAL     DAT"
+lacks 10 "ONLY2    DAT"
+check "after UNLOAD, the real A: reads its own disk" cmp -s OUT/REAL.DAT ../real.dat
+check "one floppy: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D2.TXT
+rc 11 0
+rc 12 2
+says 12 "another program hooked INT 2Fh after VFD"
+says 13 "B: is C:\\IMAGES\\DISK1.IMG"
+says 14 "held"
+rc 15 2
+says 15 "files are open on the drive"
+rc 16 1
+says 16 "unrecognized option"
+cd ..
+
+# Two real floppy drives: neither is a phantom, so both are refused;
+# --replace takes B:, and UNLOAD gives it back.
+mkdir -p twofd
+cp reala.img twofd/fa.img
+cp realb.img twofd/fb.img
+cat > twofd/steps.txt <<'EOS'
+dir a: >c:\o1.txt
+dir b: >c:\o2.txt
+dosdump c:\out\d0.txt
+vfd mount a: c:\images\disk1.img >c:\o3.txt
+call rc 3
+vfd mount b: c:\images\disk1.img >c:\o4.txt
+call rc 4
+vfd mount b: c:\images\disk1.img --replace >c:\o5.txt
+call rc 5
+dir b: >c:\o6.txt
+dir a: >c:\o7.txt
+vfd unload >c:\o8.txt
+call rc 8
+dir b: >c:\o9.txt
+dosdump c:\out\d1.txt
+EOS
+bootc twofd -drive "file=twofd/fa.img,if=floppy,index=0,format=raw" \
+    -drive "file=twofd/fb.img,if=floppy,index=1,format=raw"
+cd twofd || exit 2
+says 1 "REAL     DAT"
+says 2 "REALB    DAT"
+rc 3 2
+says 3 "drive is in use by DOS"
+rc 4 2
+says 4 "drive is in use by DOS"
+rc 5 0
+says 6 "ONE      DAT"
+says 7 "REAL     DAT"
+rc 8 0
+says 9 "REALB    DAT"
+lacks 9 "ONE      DAT"
+check "two floppies: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D1.TXT
+cd ..
+for f in reala realb; do
+    for d in onefd twofd; do
+        [ -f $d/f${f#real}.img ] || continue
+        check "$d: the real floppy $f is unchanged" cmp -s $d/f${f#real}.img $f.img
+    done
+done
+
+# One real floppy drive, with a file held open through B:, its alias:
+# B: is no phantom then, and VFD must not take it.  0:504h is the BIOS
+# data byte IO.SYS keeps for the drive the one floppy last served as:
+# set to B:, it does not ask for B:'s diskette (and wait for a key).
+mkdir -p onealias
+cp reala.img onealias/fa.img
+cat > onealias/steps.txt <<'EOS'
+dir a: >c:\o1.txt
+echo e 0:504 1 >c:\b504.txt
+echo q >>c:\b504.txt
+debug <c:\b504.txt >nul
+hold W b:\real.dat >c:\o2.txt
+dosdump c:\out\d0.txt
+vfd mount b: c:\images\disk1.img >c:\o3.txt
+call rc 3
+vfd >c:\o4.txt
+dir b: >c:\o5.txt
+dosdump c:\out\d1.txt
+EOS
+bootc onealias -drive "file=onealias/fa.img,if=floppy,index=0,format=raw" \
+    -global isa-fdc.fdtypeB=none
+cd onealias || exit 2
+says 1 "REAL     DAT"
+says 2 "held"
+rc 3 2
+says 3 "files are open on the drive"
+says 4 "VFD is not installed"
+says 5 "REAL     DAT"
+check "one floppy, a file open through B:: DOS's drive tables unchanged" cmp -s OUT/D0.TXT OUT/D1.TXT
+cd ..
+
+# An image on a VFD drive, directly or through SUBST, is refused: VFD
+# would read it through itself.  Refusals leave both drives as they are.
+mformat -C -f 1440 -v OUTER -i outer.img :: &&
+mcopy -i outer.img disk2.img ::INNER.IMG || exit 2
+cp before.img nested.base.img
+mcopy -o -i "nested.base.img@@$HD_OFFSET" outer.img ::IMAGES/OUTER.IMG || exit 2
+mkdir -p nested
+cat > nested/steps.txt <<'EOS'
+vfd mount a: c:\images\outer.img >c:\o1.txt
+call rc 1
+vfd mount b: a:\inner.img >c:\o2.txt
+call rc 2
+subst e: a:\ >c:\o3.txt
+vfd mount b: e:\inner.img >c:\o4.txt
+call rc 4
+subst e: /d >nul
+vfd mount a: a:\inner.img >c:\o5.txt
+call rc 5
+vfd mount b: c:\images\disk2.img >c:\o6.txt
+call rc 6
+vfd mount a: b:\only2.dat >c:\o7.txt
+call rc 7
+vfd >c:\o8.txt
+copy a:\inner.img c:\out\inner.img >nul
+copy b:\only2.dat c:\out\only2.dat >nul
+EOS
+BASE=nested.base.img bootc nested
+rm -f nested.base.img
+cd nested || exit 2
+rc 1 0
+rc 2 2
+says 2 "the image cannot be on a VFD drive"
+rc 4 2
+says 4 "the image cannot be on a VFD drive"
+rc 5 2
+says 5 "the image cannot be on the drive it is put in"
+rc 6 0
+rc 7 2
+says 7 "the image cannot be on a VFD drive"
+says 8 "A: is C:\\IMAGES\\OUTER.IMG"
+says 8 "B: is C:\\IMAGES\\DISK2.IMG"
+check "nested: A: still reads its image" cmp -s OUT/INNER.IMG ../disk2.img
+check "nested: B: still reads its image" cmp -s OUT/ONLY2.DAT ../only2.dat
+cd ..
+
+# UNLOAD and EJECT when DOS fails to close an image or free VFD's
+# memory (FAULT, loaded before VFD so that INT 2Fh stays VFD's): a close
+# that fails leaves that image in its drive, VFD installed and DOS's
+# tables as they were, so the command can be tried again; a disk error
+# while closing, or memory DOS does not free, comes after DOS's drives
+# are back and is reported as a failure of an UNLOAD that was done.
+mkdir -p unloadf
+cat > unloadf/steps.txt <<'EOS'
+fault 0 >nul
+dosdump c:\out\d0.txt
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+vfd mount b: c:\images\disk2.img >c:\o2.txt
+call rc 2
+dosdump c:\out\d1.txt
+fault 16 >nul
+vfd unload >c:\o3.txt
+call rc 3
+vfd >c:\o4.txt
+dosdump c:\out\d2.txt
+dir a: >c:\o5.txt
+fault 16 >nul
+vfd eject b: >c:\o6.txt
+call rc 6
+vfd >c:\o7.txt
+dir b: >c:\o8.txt
+fault 32 >nul
+vfd unload >c:\o9.txt
+call rc 9
+vfd >c:\o10.txt
+dosdump c:\out\d3.txt
+vfd mount a: c:\images\disk1.img >c:\o11.txt
+call rc 11
+fault 64 >nul
+vfd unload >c:\o12.txt
+call rc 12
+vfd >c:\o13.txt
+dosdump c:\out\d4.txt
+EOS
+bootc unloadf
+cd unloadf || exit 2
+rc 1 0
+rc 2 0
+rc 3 2
+says 3 "cannot close the image, so it stays in A:"
+lacks 3 "VFD unloaded"
+says 4 "A: is C:\\IMAGES\\DISK1.IMG"
+says 4 "B: is C:\\IMAGES\\DISK2.IMG"
+says 5 "ONE      DAT"
+check "a failed close: DOS's drive tables as they were" cmp -s OUT/D1.TXT OUT/D2.TXT
+rc 6 2
+says 6 "cannot close the image, so it stays in B:"
+lacks 6 "ejected"
+says 7 "B: is C:\\IMAGES\\DISK2.IMG"
+says 8 "ONLY2    DAT"
+rc 9 2
+says 9 "VFD unloaded"
+says 9 "but a disk error was ignored closing an image"
+says 10 "VFD is not installed"
+check "UNLOAD after an ignored disk error: DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D3.TXT
+rc 11 0
+rc 12 2
+says 12 "VFD unloaded"
+says 12 "but DOS did not free its memory"
+says 13 "VFD is not installed"
+check "UNLOAD, memory not freed: DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D4.TXT
+cd ..
 
 # ------------------------------------------------------------------
 # Protecting a mounted image on the host (design.md, "Protecting the

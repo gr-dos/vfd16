@@ -1,18 +1,21 @@
-; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M2: read-only)
+; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M3: read-only)
 ;
 ; A resident, read-only virtual floppy drive for real-mode DOS, backed by
 ; a raw floppy image file on a local FAT12/FAT16 hard disk (see
 ; docs/design.md):
 ;
-;   * A drive letter, including A: on a machine with no floppy drive:
-;     the program goes resident and points the drive's entry in DOS's
+;   * Up to two drive letters, including A: and B: on a machine with
+;     no floppy drive: the program goes resident and points each
+;     drive's entry in DOS's
 ;     current directory structure (CDS) at a drive parameter block (DPB)
 ;     whose driver is VFD's own block device driver.  The DPB also goes
 ;     in DOS's chain of DPBs, where DOS looks drives up by number.  A
 ;     letter DOS has no drive for is added; a "phantom" floppy (A: or B:
 ;     on IO.SYS's driver with no such drive in the BIOS, which MS-DOS 4
-;     keeps on a machine with no floppy drive) is replaced; any other
-;     drive DOS uses is refused.
+;     keeps on a machine with no floppy drive, and B: beside a single
+;     real A:) is replaced; a real floppy drive only when told
+;     (--replace); any other drive DOS uses is refused.  UNLOAD puts
+;     everything back as it was and frees the memory.
 ;
 ;   * Backing-file access without re-entering DOS: MOUNT, an ordinary
 ;     program running at the prompt, finds the image's clusters (the
@@ -35,14 +38,14 @@
 ;     make the next media check answer "changed", so DOS drops its
 ;     buffers and asks for the new BPB, which may be of another format.
 ;
-; Writes are refused with "write protect".  Only one drive at a time.
-; There is no unload, no hotkey and no chooser: those are later
-; milestones.  Needs DOS 3.10 or later (the CDS) and SHARE; tested on
+; Writes are refused with "write protect".  There is no hotkey and no
+; chooser: those are later milestones.  Needs DOS 3.10 or later (the CDS) and SHARE; tested on
 ; GR-DOS (MS-DOS 4.00).
 ;
 ; Build: nasm -f bin -DVERSION='"0.01"' -o vfd.com vfd.asm
 ;
-; Usage: VFD MOUNT d: image | VFD EJECT d: | VFD STATUS | VFD --help
+; Usage: VFD MOUNT d: image [--replace] | VFD EJECT d: | VFD STATUS |
+;        VFD UNLOAD | VFD --help
 ;
 ; Every message goes to standard output, so that the tests can check it.
 ; Exit status: 0 done, 1 bad usage, 2 the operation failed.
@@ -55,7 +58,40 @@
 %endif
 
 MAXEXT  equ 64                  ; most extents an image may have
+NSLOT   equ 2                   ; drives VFD serves
 MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
+
+; One drive VFD serves, a "slot": first what MOUNT sets (S.mounted up to
+; S.mend: a MOUNT on a resident VFD copies just that into the slot, with
+; interrupts off), then what attaching the drive to DOS changed, for
+; UNLOAD to put back, and the drive's DPB.  The driver's unit number is
+; the slot's.
+struc S
+.mounted:   resb 1              ; 1: an image is in the drive
+.changed:   resb 1              ; 1: the next media check says "changed"
+.drive:     resb 1              ; the drive (0 = A:)
+.hostdrv:   resb 1              ; the drive the image is on
+.hostunit:  resb 1              ; its unit on its driver
+            resb 1
+.hostdpb:   resd 1              ; its DPB, where the driver is looked up
+                                ; at every request (design.md, D11 S2)
+.dpbdrv:    resw 1              ; dpb_driver_addr's offset in a DPB
+.imghandle: resw 1              ; the image, open in the resident PSP
+.imgsecs:   resw 1              ; sectors in the image
+.nextent:   resw 1
+.extents:   resb MAXEXT * 6     ; dword host sector, word count
+.bpb:       resb 26             ; the image's BPB, as BUILD BPB returns it
+.imgpath:   resb 128
+.mend:
+.order:     resb 1              ; 0: free; else 1, 2: the order attached
+.oldnumio:  resb 1              ; the number of block drives before
+.setnumio:  resb 1              ; and after attaching
+            resb 1
+.olddpb:    resd 1              ; the DPB ours replaced in the chain, or 0
+.oldlink:   resd 1              ; the link in the chain pointing at ours
+.oldcds:    resb 58h            ; DOS's CDS entry for the drive
+.dpb:       resb 40             ; the drive's DPB (DOS keeps it up to date)
+endstruc
 
         jmp main
 
@@ -65,51 +101,29 @@ MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
 
         align 2
 devhdr: dw -1, -1               ; not in the device chain
-        dw 2000h                ; block device; the driver, not the FAT,
+        dw 2040h                ; block device; the driver, not the FAT,
                                 ; gives the media byte (no FAT read for
-                                ; BUILD BPB)
+                                ; BUILD BPB); generic IOCTL (CHKDSK asks
+                                ; for the device parameters)
         dw strategy
         dw interrupt
-        db 1                    ; units
+        db NSLOT                ; units
         db 'VFD16  '
 
 reqptr:   dd 0                  ; DOS's request header
 old2f:    dd 0
+iosysdrv: dd 0                  ; IO.SYS's block driver (the first DPB's
+                                ; when VFD was installed)
 savess:   dw 0
 savesp:   dw 0
 rd_sec:   dw 0
 rd_left:  dw 0
 rd_done:  dw 0
-
-; The mount state.  MOUNT on an installed VFD copies it, whole, into the
-; resident copy with interrupts off.
-state:
-mounted:  db 0                  ; 1: an image is in the drive
-changed:  db 0                  ; 1: the next media check says "changed"
-drive:    db 0FFh               ; our drive (0 = A:)
-hostdrv:  db 0                  ; the drive the image is on
-hostunit: db 0                  ; its unit on its driver
-hostdpb:  dd 0                  ; its DPB, where the driver is looked up
-                                ; at every request (design.md, D11 S2)
-dpbdrv:   dw 0                  ; dpb_driver_addr's offset in a DPB
-imghandle: dw 0FFFFh            ; the image, open in the resident PSP
-imgsecs:  dw 0                  ; sectors in the image
-nextent:  dw 0
-extents:  times MAXEXT * 6 db 0 ; dword host sector, word count
-bpb:      times 26 db 0         ; the image's BPB, as BUILD BPB returns it
-imgpath:  times 128 db 0
-state_end:
-
-; What install changed, for an unload to put back (none yet)
-oldcds:   times 58h db 0        ; DOS's CDS entry for our drive
-olddpb:   dd 0                  ; the DPB ours replaced in the chain, or 0
-oldlink:  dd 0                  ; the link in the chain now pointing at ours
-oldnumio: db 0                  ; the number of block drives
-
-dpb:      times 40 db 0         ; our drive's DPB (DOS keeps it up to date)
 hostpkt:  times 32 db 0         ; request header for the host driver
 hstrat:   dd 0                  ; the host driver's entries, for one call
 hintr:    dd 0
+
+slots:    times NSLOT * S_size db 0
 
 ; ----------------------------------------------------------------------
 ; INT 2Fh: AH=MPX_ID AL=0 is the installation check.  Answers AL=FFh,
@@ -128,7 +142,7 @@ int2f:  cmp ah, MPX_ID
 .chain: jmp far [cs:old2f]
 
 ; ----------------------------------------------------------------------
-; The block device driver.
+; The block device driver.  BP = the unit's slot; SS = DS = CS.
 
 strategy:
         mov [cs:reqptr], bx
@@ -158,9 +172,15 @@ interrupt:
         pop ds
         les bx, [reqptr]
         mov ax, 8101h                   ; unknown unit
-        cmp byte [es:bx + 1], 0
-        jne .done
-        mov al, [es:bx + 2]
+        mov bp, slots
+%if NSLOT != 2
+%error "the unit's slot below assumes two"
+%endif
+        cmp byte [es:bx + 1], 1
+        ja .done
+        jb .unit0
+        add bp, S_size
+.unit0: mov al, [es:bx + 2]
         cmp al, 1
         je .media
         cmp al, 2
@@ -171,37 +191,95 @@ interrupt:
         je .write
         cmp al, 9
         je .write
+        cmp al, 13h
+        je .ioctl
+        cmp al, 17h                     ; get, set logical drive map
+        je .map
+        cmp al, 18h
+        je .map
         mov ax, 8103h                   ; unknown command
         jmp .done
 
+.map:   mov byte [es:bx + 1], 0         ; no other letter for the unit
+        mov ax, 0100h
+        jmp .done
+
+; generic IOCTL: only GET DEVICE PARAMETERS (category 08h, 60h), with
+; the image's BPB, whatever the special functions ask
+.ioctl: mov ax, 8103h
+        cmp word [es:bx + 0Dh], 6008h
+        jne .done
+        mov ax, 8102h
+        cmp byte [bp + S.mounted], 0
+        je .done
+        mov ax, [bp + S.bpb + 13]       ; cylinders: sectors / (sectors a
+        mul word [bp + S.bpb + 15]      ; track * heads); MOUNT allows only
+        mov cx, ax                      ; a format's own geometry, but a
+        mov ax, 810Ch                   ; bad one fails here (general
+        test dx, dx                     ; failure), never divides by 0
+        jnz .gfail
+        jcxz .gfail
+        mov ax, [bp + S.imgsecs]
+        div cx
+        mov si, ax
+        les di, [es:bx + 13h]
+        mov ax, [bp + S.imgsecs]        ; the device type, by its size
+        mov dl, 0                       ; 160K to 360K
+        cmp ax, 720
+        jbe .type
+        mov dl, 1                       ; 1.2M
+        cmp ax, 2400
+        je .type
+        mov dl, 2                       ; 720K
+        cmp ax, 1440
+        je .type
+        mov dl, 7                       ; 1.44M
+        cmp ax, 2880
+        je .type
+        mov dl, 9                       ; 2.88M
+.type:  mov [es:di + 1], dl
+        mov word [es:di + 2], 0         ; removable, no change line
+        mov [es:di + 4], si             ; cylinders
+        mov byte [es:di + 6], 0         ; media type
+        add di, 7
+        lea si, [bp + S.bpb]
+        mov cx, 25
+        rep movsb
+        xor ax, ax
+        mov cx, 3
+        rep stosw
+        mov ax, 0100h
+.gfail: jmp .done
+
 .media: mov ah, 1                       ; not changed
-        cmp byte [mounted], 0
+        cmp byte [bp + S.mounted], 0
         je .mchg
-        cmp byte [changed], 0
+        cmp byte [bp + S.changed], 0
         je .mset
-.mchg:  mov byte [changed], 0
+.mchg:  mov byte [bp + S.changed], 0
         mov ah, 0FFh                    ; changed
 .mset:  mov [es:bx + 0Eh], ah
         mov ax, 0100h
         jmp .done
 
 .bpb:   mov ax, 8102h                   ; not ready
-        cmp byte [mounted], 0
+        cmp byte [bp + S.mounted], 0
         je .done
-        mov word [es:bx + 12h], bpb
+        lea ax, [bp + S.bpb]
+        mov [es:bx + 12h], ax
         mov [es:bx + 14h], cs
         mov ax, 0100h
         jmp .done
 
 .write: mov word [es:bx + 12h], 0
         mov ax, 8102h
-        cmp byte [mounted], 0
+        cmp byte [bp + S.mounted], 0
         je .done
         mov ax, 8100h                   ; write protect
         jmp .done
 
 .read:  mov ax, 8102h
-        cmp byte [mounted], 0
+        cmp byte [bp + S.mounted], 0
         jne .rd
         mov word [es:bx + 12h], 0
         jmp .done
@@ -234,8 +312,8 @@ interrupt:
 
 ; ----------------------------------------------------------------------
 ; img_read: read CX image sectors from sector DX to ES:DI, through the
-; extents.  DS = CS.  Returns CX = sectors read; CF and AL = device error
-; code on failure.  Destroys AX, BX, DX, SI, DI, ES.
+; extents of slot BP.  DS = SS = CS.  Returns CX = sectors read; CF and
+; AL = device error code on failure.  Destroys AX, BX, DX, SI, DI, ES.
 
 img_read:
         mov [rd_sec], dx
@@ -244,12 +322,12 @@ img_read:
         mov ax, dx
         add ax, cx
         jc .nf
-        cmp ax, [imgsecs]
+        cmp ax, [bp + S.imgsecs]
         ja .nf
 .loop:  cmp word [rd_left], 0
         je .ok
-        mov si, extents
-        mov cx, [nextent]
+        lea si, [bp + S.extents]
+        mov cx, [bp + S.nextent]
         mov ax, [rd_sec]
 .find:  jcxz .nf
         cmp ax, [si + 4]
@@ -302,8 +380,9 @@ img_read:
 
 ; ----------------------------------------------------------------------
 ; host_read: read CX sectors from host sector DX:AX to ES:DI by calling
-; the host drive's device driver, looked up in its DPB now.  DS = CS.
-; CF and AL = error code on failure.  Preserves BX, CX, DX, SI, DI, ES.
+; the host drive (slot BP's) device driver, looked up in its DPB now.
+; DS = SS = CS.  CF and AL = error code on failure.  Preserves BX, CX,
+; DX, SI, DI, BP, ES.
 
 host_read:
         push bx
@@ -314,7 +393,7 @@ host_read:
         push bp
         push es
         mov byte [hostpkt], 1Eh
-        mov bl, [hostunit]
+        mov bl, [bp + S.hostunit]
         mov [hostpkt + 1], bl
         mov byte [hostpkt + 2], 4       ; INPUT
         mov word [hostpkt + 3], 0
@@ -325,8 +404,8 @@ host_read:
         mov word [hostpkt + 18h], 0
         mov [hostpkt + 1Ah], ax
         mov [hostpkt + 1Ch], dx
-        les si, [hostdpb]
-        mov bx, [dpbdrv]
+        mov bx, [bp + S.dpbdrv]
+        les si, [bp + S.hostdpb]
         mov cl, [es:si + bx + 4]        ; dpb_media
         mov [hostpkt + 0Dh], cl
         les si, [es:si + bx]            ; the driver's header
@@ -386,6 +465,30 @@ host_read:
 stacktop:
 resident_end:
 
+; The transient program works on slot 0 of its own copy (which becomes
+; the resident one's slot 0 when it installs), by these names.
+stg       equ slots
+mounted   equ stg + S.mounted
+changed   equ stg + S.changed
+drive     equ stg + S.drive
+hostdrv   equ stg + S.hostdrv
+hostunit  equ stg + S.hostunit
+hostdpb   equ stg + S.hostdpb
+dpbdrv    equ stg + S.dpbdrv
+imghandle equ stg + S.imghandle
+imgsecs   equ stg + S.imgsecs
+nextent   equ stg + S.nextent
+extents   equ stg + S.extents
+bpb       equ stg + S.bpb
+imgpath   equ stg + S.imgpath
+order     equ stg + S.order
+oldnumio  equ stg + S.oldnumio
+setnumio  equ stg + S.setnumio
+olddpb    equ stg + S.olddpb
+oldlink   equ stg + S.oldlink
+oldcds    equ stg + S.oldcds
+dpb       equ stg + S.dpb
+
 ; ======================================================================
 ; Transient part: the command line program.
 ; ======================================================================
@@ -429,6 +532,9 @@ main:
         mov di, s_statusw
         call streq
         je cmd_status
+        mov di, s_unload
+        call streq
+        je cmd_unload
         mov dx, m_badcmd
         jmp usage_error
 
@@ -488,10 +594,12 @@ check_dos:
         jb .old
 .ok:    mov word [cdssize], 51h         ; DOS 3.x
         mov word [drvoff], 12h          ; dpb_driver_addr, DOS 2 and 3
+        mov word [sfsize], 35h          ; an SFT entry
         cmp al, 4
         jb .done
         mov word [cdssize], 58h
         mov word [drvoff], 13h
+        mov word [sfsize], 3Bh
 .done:  ret
 .old:   mov dx, m_olddos
         jmp fail
@@ -583,10 +691,12 @@ res_open:
         pop bx
         ret
 
-; res_close: close handle BX of the resident copy's PSP (segment ES)
+; res_close: close handle BX of the resident copy's PSP (segment ES).
+; CF and AX = DOS's error if the close failed (FFFFh, no handle: CF
+; clear).
 res_close:
         cmp bx, 0FFFFh
-        je .r
+        je .r                           ; equal: CF clear
         push bx
         mov bx, es
         mov ah, 50h
@@ -594,9 +704,13 @@ res_close:
         pop bx
         mov ah, 3Eh
         int 21h
+        pushf
+        push ax
         mov bx, cs
         mov ah, 50h
         int 21h
+        pop ax
+        popf
 .r:     ret
 
 ; ----------------------------------------------------------------------
@@ -606,7 +720,18 @@ cmd_mount:
         call check_dos
         cmp word [argc], 3
         je .n3
-        mov si, [argv]
+        cmp word [argc], 4
+        jne .nops
+        mov si, [argv + 6]
+        mov di, s_replace
+        call streq
+        jne .badopt
+        mov byte [replace], 1
+        jmp .n3
+.badopt:
+        mov dx, m_badopt
+        jmp usage_error
+.nops:  mov si, [argv]
         mov dx, m_operands
         jmp usage_error
 .n3:    mov si, [argv + 2]
@@ -709,6 +834,21 @@ cmd_mount:
         mov [hostdpb], si
         mov [hostdpb + 2], es
 
+        ; not on any VFD drive, under any letter (SUBST, JOIN): reading
+        ; it would call VFD's driver from inside itself, and a change
+        ; or eject of that drive would pull it from under this one
+        call find_resident
+        jc .notvfd
+        mov ax, es
+        les si, [hostdpb]
+        mov bx, [drvoff]
+        cmp word [es:si + bx], devhdr
+        jne .notvfd
+        cmp [es:si + bx + 2], ax
+        jne .notvfd
+        mov dx, m_onvfd
+        jmp fail_close
+.notvfd:
         ; the image: its size, then its BPB
         call image_geometry
 
@@ -743,6 +883,7 @@ cmd_mount:
         mov [dpbdrv], ax
         push cs
         pop es
+        mov bp, stg                     ; img_read's and host_read's slot
         call find_extents
         call verify
         call crit_check                 ; nothing above was ignored
@@ -751,15 +892,32 @@ cmd_mount:
         mov byte [changed], 1
 
         call find_resident
-        jc install
+        jnc .inst
+        mov [rseg], cs                  ; not installed: this copy will be,
+        mov word [rslot], stg           ; slot 0
+        mov byte [order], 1
+        mov ah, 52h
+        int 21h
+        les bx, [es:bx]                 ; IO.SYS's driver: the first DPB's
+        mov si, [drvoff]
+        mov ax, [es:bx + si]
+        mov [iosysdrv], ax
+        mov ax, [es:bx + si + 2]
+        mov [iosysdrv + 2], ax
+        jmp install
+.inst:  mov [rseg], es
+        mov ax, [es:iosysdrv]
+        mov [iosysdrv], ax
+        mov ax, [es:iosysdrv + 2]
+        mov [iosysdrv + 2], ax
+        mov al, [drive]
+        call find_slot
+        jnc .same
+        jmp attach                      ; a drive VFD does not serve yet
 
-        ; installed: change the image in the drive
-        mov al, [es:drive]
-        cmp al, [drive]
-        je .same
-        mov dx, m_onedrive
-        jmp fail_close
-.same:  call res_open                   ; the resident copy's own handle
+        ; a drive VFD serves: change the image in it
+.same:  mov [rslot], bx
+        call res_open                   ; the resident copy's own handle
         jnc .resopen
         mov dx, m_noopen
         jmp fail_close
@@ -773,134 +931,94 @@ cmd_mount:
         call res_close
         call crit_check
 .commit:
-        mov bx, [es:imghandle]          ; the old image's handle
-        mov si, state
-        mov di, si
-        mov cx, state_end - state
+        mov di, [rslot]
+        mov bx, [es:di + S.imghandle]   ; the old image's handle
+        mov si, stg
+        mov cx, S.mend
         cli
         rep movsb
         sti
         call res_close                  ; closed only now: no gap
+        mov dx, m_closeold
+        jc .oldbad
+        mov dx, m_critold
+        cmp byte [criterr], 0
+        je .oldok
+.oldbad:
+        push dx
         mov bx, [handle]
         mov ah, 3Eh
         int 21h
-        cmp byte [criterr], 0
-        je mounted_msg
         call mounted_line               ; mounted, but say what went wrong
-        mov dx, m_critold
+        pop dx
         jmp fail
+.oldok: mov bx, [handle]
+        mov ah, 3Eh
+        int 21h
+        jmp mounted_msg
+
+; another drive for a resident VFD, in a free slot
+attach:
+        mov bx, slots                   ; a free slot, and the next order
+        xor dx, dx
+        mov cx, NSLOT
+.slot:  mov al, [es:bx + S.order]
+        test al, al
+        jnz .used
+        mov [rslot], bx
+.used:  cmp al, dl
+        jbe .next
+        mov dl, al
+.next:  add bx, S_size
+        loop .slot
+        cmp word [rslot], 0
+        jne .free
+        mov dx, m_twodrives
+        jmp fail_close
+.free:  inc dl
+        mov [order], dl
+        call attach_check
+        call attach_prepare
+        mov es, [rseg]
+        call res_open
+        jnc .opened
+        mov dx, m_noopen
+        jmp fail_close
+.opened:
+        mov [imghandle], ax
+        mov ah, 0Dh
+        int 21h
+        cmp byte [criterr], 0
+        je .copy
+        mov bx, [imghandle]
+        call res_close
+        call crit_check
+.copy:  mov si, stg                     ; the whole slot, then DOS's tables
+        mov di, [rslot]
+        mov cx, S_size
+        cli
+        rep movsb
+        call attach_commit
+        sti
+        mov bx, [handle]
+        mov ah, 3Eh
+        int 21h
+        jmp mounted_msg
 
 ; first MOUNT: become the drive and stay resident
 install:
-        mov ah, 52h                     ; the list of lists
-        int 21h
-        mov al, [drive]
-        cmp al, [es:bx + 21h]           ; LASTDRIVE
-        jb .inrange
-        mov dx, m_lastdrive
-        jmp fail_close
-.inrange:
-        les di, [es:bx + 16h]           ; the CDS array
-        xor ah, ah
-        mul word [cdssize]
-        add di, ax
-        mov [cds], di
-        mov [cds + 2], es
-        mov ax, [es:di + 45h]           ; the DPB it points at, if any
-        mov [cdsdpb], ax
-        mov ax, [es:di + 47h]
-        mov [cdsdpb + 2], ax
-        ; a DPB DOS already has for the drive must be a phantom
-        ; floppy's, which ours replaces
-        call find_dpb
-        jc .nodpb
-        call phantom
-        jc .used
-        mov byte [isphantom], 1
-.nodpb: les di, [cds]
-        test word [es:di + 43h], 8000h  ; network
-        jnz .used
-        test word [es:di + 43h], 4000h  ; in use: only as that phantom
-        jz .free
-        cmp byte [isphantom], 0
-        je .used
-        mov ax, [cdsdpb]
-        cmp ax, [olddpb]
-        jne .used
-        mov ax, [cdsdpb + 2]
-        cmp ax, [olddpb + 2]
-        je .free
-.used:  mov dx, m_inuse
-        jmp fail_close
-.free:  ; keep DOS's entry, for an unload to put back
-        push ds
-        push es
-        pop ds
-        mov si, di
-        push cs
-        pop es
-        mov di, oldcds
-        mov cx, [cs:cdssize]
-        rep movsb
-        pop ds
-
-        ; our DPB, from the image's BPB
-        push cs
-        pop es
-        mov si, bpb
-        mov bp, dpb
-        mov ah, 53h
-        int 21h
-        push cs
-        pop ds
-        mov al, [drive]
-        mov [dpb], al
-        mov byte [dpb + 1], 0
-        mov bx, [drvoff]
-        mov word [dpb + bx], devhdr
-        mov [dpb + bx + 2], cs
-        mov byte [dpb + bx + 5], 0FFh   ; never accessed: media check
-        mov word [dpb + bx + 6], 0FFFFh ; the end of the chain
-        mov word [dpb + bx + 8], 0FFFFh
-        call link_dpb
-        jnc .linked
-        mov dx, m_nochain
-        jmp fail_close
-.linked:
-
+        call attach_check
+        call attach_prepare
         mov ax, 3500h + 2Fh
         int 21h
         mov [old2f], bx
         mov [old2f + 2], es
+        cli
+        call attach_commit
+        sti
         mov dx, int2f
         mov ax, 2500h + 2Fh
         int 21h
-
-        ; the CDS entry: "X:\", in use, our DPB
-        les di, [cds]
-        cli
-        mov al, [drive]
-        add al, 'A'
-        mov ah, ':'
-        stosw
-        mov ax, '\'
-        stosw
-        mov di, [cds]
-        mov word [es:di + 43h], 4000h   ; curdir_flags: in use
-        mov word [es:di + 45h], dpb     ; curdir_devptr
-        mov [es:di + 47h], cs
-        mov word [es:di + 49h], 0FFFFh  ; curdir_ID: not yet known
-        mov word [es:di + 4Bh], 0FFFFh
-        mov word [es:di + 4Dh], 0       ; curdir_user_word
-        mov word [es:di + 4Fh], 2       ; curdir_end
-        cmp word [cdssize], 58h
-        jb .cdsdone
-        mov byte [es:di + 51h], 0       ; curdir_type
-        mov word [es:di + 52h], 0       ; curdir_ifs_hdr
-        mov word [es:di + 54h], 0
-        mov word [es:di + 56h], 0       ; curdir_fsda
-.cdsdone:
-        sti
 
         call mounted_line
         mov si, m_resident
@@ -934,17 +1052,200 @@ mounted_msg:
         mov al, 0
         jmp exit
 
+; find_slot: the slot of resident copy ES serving drive AL: CF clear
+; and BX = it, or CF
+find_slot:
+        mov bx, slots
+        mov cx, NSLOT
+.l:     cmp byte [es:bx + S.order], 0
+        je .n
+        cmp [es:bx + S.drive], al
+        je .f
+.n:     add bx, S_size
+        loop .l
+        stc
+        ret
+.f:     clc
+        ret
+
+; ----------------------------------------------------------------------
+; Attaching a drive to DOS, in three steps: attach_check, that DOS can
+; spare it (fail_close if not); attach_prepare, the slot's attach part
+; and DPB, in stg, for slot rslot of the copy at rseg; attach_commit,
+; with interrupts off, the chain link, NUMIO and the CDS entry.
+;
+; A drive DOS has no DPB for is added at the end of the chain, if it is
+; below LASTDRIVE.  A DPB DOS has for the drive is replaced if it is a
+; phantom floppy's (see phantom), or, with --replace, a real floppy's
+; (A: or B: on IO.SYS's driver, the BIOS has it), either with no file
+; open on it; never anything else.  Its CDS entry must be in use only for that
+; DPB: not SUBST, JOIN or network.
+
+attach_check:
+        mov ah, 52h                     ; the list of lists
+        int 21h
+        mov [lol], bx
+        mov [lol + 2], es
+        mov al, [drive]
+        cmp al, [es:bx + 21h]           ; LASTDRIVE
+        jb .inrange
+        mov dx, m_lastdrive
+        jmp fail_close
+.inrange:
+        les di, [es:bx + 16h]           ; the CDS array
+        xor ah, ah
+        mul word [cdssize]
+        add di, ax
+        mov [cds], di
+        mov [cds + 2], es
+        mov ax, [es:di + 45h]           ; the DPB it points at, if any
+        mov [cdsdpb], ax
+        mov ax, [es:di + 47h]
+        mov [cdsdpb + 2], ax
+        mov byte [isreplace], 0
+        call find_dpb
+        jc .nodpb
+        call phantom
+        jnc .open                       ; a phantom: replaced
+        cmp al, 2
+        jne .used                       ; not a floppy at all
+        cmp byte [replace], 0
+        je .used                        ; a real floppy: only if told
+.open:  mov ax, [olddpb]                ; either way, with no file open
+        mov dx, [olddpb + 2]            ; through it (a phantom B: may be
+        call files_open                 ; the one real drive's alias)
+        jnc .take
+        mov dx, m_filesopen2
+        jmp fail_close
+.take:  mov byte [isreplace], 1
+.nodpb: les di, [cds]
+        mov ax, [es:di + 43h]
+        test ax, 0B000h                 ; network, JOIN, SUBST
+        jnz .used
+        test ax, 4000h                  ; in use: only as that DPB
+        jz .free
+        cmp byte [isreplace], 0
+        je .used
+        mov ax, [cdsdpb]
+        cmp ax, [olddpb]
+        jne .used
+        mov ax, [cdsdpb + 2]
+        cmp ax, [olddpb + 2]
+        je .free
+.used:  mov dx, m_inuse
+        jmp fail_close
+.free:  ret
+
+attach_prepare:
+        ; keep DOS's CDS entry, for UNLOAD to put back
+        push ds
+        lds si, [cds]
+        push cs
+        pop es
+        mov di, oldcds
+        mov cx, [cs:cdssize]
+        rep movsb
+        pop ds
+        ; the DPB, from the image's BPB
+        mov si, bpb
+        mov bp, dpb
+        mov ah, 53h
+        int 21h
+        push cs
+        pop ds
+        mov al, [drive]
+        mov [dpb], al
+        xor cl, cl                      ; the unit: the slot's number
+        cmp word [rslot], slots
+        je .unit
+        inc cl
+.unit:  mov [dpb + 1], cl
+        mov bx, [drvoff]
+        mov word [dpb + bx], devhdr
+        mov ax, [rseg]
+        mov [dpb + bx + 2], ax
+        mov byte [dpb + bx + 5], 0FFh   ; never accessed: media check
+        mov word [dpb + bx + 6], 0FFFFh ; the end of the chain
+        mov word [dpb + bx + 8], 0FFFFh
+        ; its place in the chain: the DPB it replaces, or the end
+        mov si, bx
+        add si, 6                       ; dpb_next_dpb
+        les bx, [lol]
+        mov al, [es:bx + 20h]           ; NUMIO, and what it becomes
+        mov [oldnumio], al
+        mov ah, [drive]
+        inc ah
+        cmp ah, al
+        jae .numio
+        mov ah, al
+.numio: mov [setnumio], ah
+        cmp byte [isreplace], 0
+        je .toend
+        les bx, [olddpb]                ; ours goes where it was
+        mov ax, [es:bx + si]
+        mov dx, [es:bx + si + 2]
+        mov [dpb + si], ax
+        mov [dpb + si + 2], dx
+        ret
+.toend: mov di, bx                      ; the last link
+        mov cx, 32
+.walk:  cmp word [es:di], 0FFFFh
+        je .last
+        les di, [es:di]
+        add di, si
+        loop .walk
+        mov dx, m_nochain
+        jmp fail_close
+.last:  mov [oldlink], di
+        mov [oldlink + 2], es
+        mov word [olddpb], 0
+        mov word [olddpb + 2], 0
+        ret
+
+; attach_commit: with interrupts off (the caller's), DS = CS
+attach_commit:
+        les di, [oldlink]
+        mov ax, [rslot]
+        add ax, S.dpb
+        mov [es:di], ax
+        mov dx, [rseg]
+        mov [es:di + 2], dx
+        les bx, [lol]
+        mov cl, [setnumio]
+        mov [es:bx + 20h], cl
+        ; the CDS entry: "X:\", in use, our DPB
+        les di, [cds]
+        push ax
+        mov al, [drive]
+        add al, 'A'
+        mov ah, ':'
+        stosw
+        mov ax, '\'
+        stosw
+        pop ax
+        mov di, [cds]
+        mov word [es:di + 43h], 4000h   ; curdir_flags: in use
+        mov [es:di + 45h], ax           ; curdir_devptr
+        mov [es:di + 47h], dx
+        mov word [es:di + 49h], 0FFFFh  ; curdir_ID: not yet known
+        mov word [es:di + 4Bh], 0FFFFh
+        mov word [es:di + 4Dh], 0       ; curdir_user_word
+        mov word [es:di + 4Fh], 2       ; curdir_end
+        cmp word [cdssize], 58h
+        jb .done
+        mov byte [es:di + 51h], 0       ; curdir_type
+        mov word [es:di + 52h], 0       ; curdir_ifs_hdr
+        mov word [es:di + 54h], 0
+        mov word [es:di + 56h], 0       ; curdir_fsda
+.done:  ret
+
 ; find_dpb: look for a DPB for our drive in DOS's chain of DPBs.  CF
 ; clear if there is one: olddpb is it, and oldlink the link (in the list
 ; of lists or the DPB before) that points at it; ES:DI = the DPB.
 find_dpb:
-        mov ah, 52h
-        int 21h                         ; ES:BX = list of lists
-        mov [lol], bx
-        mov [lol + 2], es
+        les di, [lol]                   ; ES:DI: a link
         mov si, [drvoff]
         add si, 6                       ; dpb_next_dpb
-        mov di, bx                      ; ES:DI: a link
         mov cx, 32
         mov al, [drive]
 .walk:  cmp word [es:di], 0FFFFh        ; the end
@@ -963,59 +1264,13 @@ find_dpb:
         clc
         ret
 
-; link_dpb: put our DPB in DOS's chain of DPBs.  DOS looks drives up
-; there by number (FIND_DPB, as FindNext does through InitCDS), and only
-; for drives below the number of block drives in the list of lists
-; (NUMIO).  Ours takes the place of the phantom floppy's DPB find_dpb
-; found, or goes at the end; NUMIO is raised to cover our drive.  What
-; it changes is kept, for an unload to put back.  CF on failure.
-link_dpb:
-        les bx, [lol]
-        mov al, [es:bx + 20h]
-        mov [oldnumio], al
-        mov si, [drvoff]
-        add si, 6                       ; dpb_next_dpb
-        cmp byte [isphantom], 0
-        je .toend
-        les bx, [olddpb]                ; ours goes where it was
-        mov ax, [es:bx + si]
-        mov dx, [es:bx + si + 2]
-        mov [dpb + si], ax
-        mov [dpb + si + 2], dx
-        les di, [oldlink]
-        jmp .link
-.toend: mov di, bx                      ; the last link
-        mov cx, 32
-.walk:  cmp word [es:di], 0FFFFh
-        je .last
-        les di, [es:di]
-        add di, si
-        loop .walk
-        stc
-        ret
-.last:  mov [oldlink], di
-        mov [oldlink + 2], es
-        mov word [olddpb], 0
-        mov word [olddpb + 2], 0
-.link:  cli
-        mov word [es:di], dpb
-        mov [es:di + 2], cs
-        les bx, [lol]
-        mov al, [drive]
-        inc al
-        cmp al, [es:bx + 20h]
-        jbe .done
-        mov [es:bx + 20h], al
-.done:  sti
-        clc
-        ret
-
-; phantom: CF clear if the DPB at ES:DI, for our drive, is a floppy
-; drive the BIOS does not have: A: or B: on IO.SYS's own driver (the
-; first DPB's), with fewer floppy drives in the BIOS's equipment word
-; than that.  MS-DOS 4.00 keeps A: and B: on a machine with no floppy
-; drive, and one drive serves as both A: and B:; reading such a drive
-; fails.
+; phantom: what the DPB at ES:DI, for our drive, is.  CF clear: a
+; floppy drive the BIOS does not have: A: or B: on IO.SYS's own driver,
+; IO.SYS's unit of the same number, with fewer floppy drives in the
+; BIOS's equipment word than that.  MS-DOS 4.00 keeps A: and B: on a
+; machine with no floppy drive, and one drive serves as both A: and B:;
+; reading such a drive fails.  Else CF, and AL = 2 for a floppy drive
+; the BIOS has, 0 for anything else.
 phantom:
         mov al, [drive]
         cmp al, 2
@@ -1024,17 +1279,13 @@ phantom:
         jne .no
         cmp [es:di + 1], al             ; IO.SYS's unit of the same number
         jne .no
-        mov bx, [drvoff]                ; on IO.SYS's driver, which
-        mov dx, [es:di + bx]            ; is the first DPB's (A:'s)
-        mov cx, [es:di + bx + 2]
-        push es
-        push di
-        les di, [lol]
-        les di, [es:di]                 ; the first DPB
-        cmp dx, [es:di + bx]
-        jne .nop
-        cmp cx, [es:di + bx + 2]
-        jne .nop
+        mov bx, [drvoff]                ; on IO.SYS's driver
+        mov dx, [es:di + bx]
+        cmp dx, [iosysdrv]
+        jne .no
+        mov dx, [es:di + bx + 2]
+        cmp dx, [iosysdrv + 2]
+        jne .no
         int 11h                         ; floppy drives in the BIOS
         xor cl, cl
         test al, 1
@@ -1044,16 +1295,49 @@ phantom:
         rol cl, 1
         and cl, 3
         inc cl
-.count: mov al, [drive]
-        cmp al, cl
-        jb .nop                         ; a real drive
-        pop di
-        pop es
+.count: mov al, 2
+        cmp [drive], cl
+        jb .real                        ; a real drive
         clc
         ret
-.nop:   pop di
+.no:    mov al, 0
+.real:  stc
+        ret
+
+; files_open: CF if a file is open on the drive whose DPB is DX:AX (an
+; SFT entry in use, not a device or a network file, on that DPB)
+files_open:
+        push es
+        mov [tdpb], ax
+        mov [tdpb + 2], dx
+        mov ah, 52h
+        int 21h
+        les di, [es:bx + 4]             ; the first SFT block
+.blk:   cmp di, 0FFFFh
+        je .none
+        mov cx, [es:di + 4]
+        lea si, [di + 6]
+.ent:   jcxz .nextb
+        cmp word [es:si], 0             ; sf_ref_count
+        je .skip
+        test word [es:si + 5], 8080h    ; network, device
+        jnz .skip
+        mov ax, [es:si + 7]             ; sf_devptr
+        cmp ax, [tdpb]
+        jne .skip
+        mov ax, [es:si + 9]
+        cmp ax, [tdpb + 2]
+        jne .skip
         pop es
-.no:    stc
+        stc
+        ret
+.skip:  add si, [sfsize]
+        dec cx
+        jmp .ent
+.nextb: les di, [es:di]
+        jmp .blk
+.none:  pop es
+        clc
         ret
 
 ; "A: is C:\X.IMG, 2880 sectors in 3 extents on C:, read-only"
@@ -1223,6 +1507,13 @@ image_geometry:
         shr ax, cl
         cmp ax, [si + 0Bh]
         ja .badbpb
+        mov di, [stdbpb]                ; the geometry: the format's own
+        mov ax, [si + 0Dh]              ; sectors a track
+        cmp ax, [di + 13]
+        jne .badbpb
+        mov ax, [si + 0Fh]              ; heads
+        cmp ax, [di + 15]
+        jne .badbpb
         mov di, bpb
         mov cx, 25
         rep movsb
@@ -1513,9 +1804,11 @@ cmd_eject:
         mov [drive], al
         call find_resident
         jc .notours
-        mov al, [es:drive]
-        cmp al, [drive]
-        jne .notours
+        mov [rseg], es
+        mov al, [drive]
+        call find_slot
+        jc .notours
+        mov [rslot], bx
         call guard
         mov ah, 0Dh
         int 21h
@@ -1523,13 +1816,25 @@ cmd_eject:
         je .eject                       ; the image stays in the drive
         mov dx, m_crit
         jmp fail
-.eject: cli
-        mov byte [es:mounted], 0
-        mov byte [es:changed], 1
+.eject: mov es, [rseg]
+        mov di, [rslot]
+        cli
+        mov byte [es:di + S.mounted], 0
+        mov byte [es:di + S.changed], 1
         mov bx, 0FFFFh
-        xchg bx, [es:imghandle]
+        xchg bx, [es:di + S.imghandle]
         sti
+        push bx
         call res_close                  ; the image is free again
+        pop bx
+        jnc .closed
+        cli                             ; still open: it stays mounted
+        mov [es:di + S.imghandle], bx
+        mov byte [es:di + S.mounted], 1
+        sti
+        mov dx, m_noclose
+        jmp fail_drive
+.closed:
         mov al, [drive]
         call putdrive
         mov si, m_ejected
@@ -1544,7 +1849,7 @@ cmd_eject:
         jmp fail
 
 ; ----------------------------------------------------------------------
-; VFD STATUS (also VFD alone)
+; VFD STATUS (also VFD alone): a line for each drive
 
 cmd_status:
         call find_resident
@@ -1553,26 +1858,304 @@ cmd_status:
         call puts
         mov al, 0
         jmp exit
-.inst:  push ds                         ; copy the resident state here
-        push es
-        pop ds
-        pop es
-        mov si, state
-        mov di, si
-        mov cx, state_end - state
-        rep movsb
-        push cs
-        pop ds
+.inst:  mov [rseg], es
+        mov bx, slots
+.slot:  mov es, [rseg]
+        cmp byte [es:bx + S.order], 0
+        je .next
+        push bx
+        call get_slot
         cmp byte [mounted], 0
         je .empty
         call mounted_line
-        mov al, 0
-        jmp exit
+        jmp .done
 .empty: mov al, [drive]
         call putdrive
         mov si, m_empty
         call puts
+.done:  pop bx
+.next:  add bx, S_size
+        cmp bx, slots + NSLOT * S_size
+        jb .slot
         mov al, 0
+        jmp exit
+
+; ----------------------------------------------------------------------
+; VFD UNLOAD: detach every drive, put back what attaching changed, and
+; free the resident copy.  Everything that can be is checked first, and
+; refuses with nothing changed: INT 2Fh must still be VFD's; for each
+; drive, in the reverse of the order attached, its CDS entry and the
+; chain link must still point at VFD's DPB and NUMIO be what VFD left;
+; no file may be open on it, and it may not be the current drive; and
+; VFD's memory block must be intact and its own.  Then DOS's buffers
+; are flushed and invalidated (INT 21h AH=0Dh: "flush and invalidate
+; all buffers", MS-DOS 4.00's $DISK_RESET), so that none holds a sector
+; of a VFD drive under a letter that is about to be another drive.
+; Each drive is ejected and its image closed: if DOS fails a close, the
+; image goes back in, still open, and UNLOAD stops there, VFD installed
+; and DOS's tables untouched, to be run again (drives ejected before it
+; stay empty).  Then the chain, the CDS entries and NUMIO are put back,
+; a replaced DPB marked never accessed, so that DOS checks that drive's
+; media again before using it; INT 2Fh is put back and the memory
+; freed.  A critical error ignored while closing, or a free DOS fails,
+; can't be undone by then: they are reported, status 2, after "VFD
+; unloaded".
+
+cmd_unload:
+        call check_dos
+        cmp word [argc], 1
+        je .n1
+        mov si, [argv]
+        mov dx, m_operands
+        jmp usage_error
+.n1:    call find_resident
+        jnc .inst
+        mov dx, m_notinst1
+        jmp fail
+.inst:  mov [rseg], es
+        call guard
+        mov ax, 352Fh
+        int 21h
+        cmp bx, int2f
+        jne .hooked
+        mov ax, es
+        cmp ax, [rseg]
+        je .ours
+.hooked:
+        mov dx, m_hooked
+        jmp fail
+.ours:  mov ah, 19h
+        int 21h
+        mov [curdrv], al
+        mov ah, 52h
+        int 21h
+        mov [lol], bx
+        mov [lol + 2], es
+        mov al, [es:bx + 20h]
+        mov [numio], al
+
+        mov byte [ord], NSLOT           ; check, latest attached first
+.check: mov al, [ord]
+        test al, al
+        jz .flush
+        mov es, [rseg]
+        call slot_by_order
+        jc .cnext
+        call get_slot
+        mov al, [drive]
+        cmp al, [curdrv]
+        jne .notcur
+        mov dx, m_curdrv
+        jmp fail_drive
+.notcur:
+        call cds_of
+        mov ax, [es:di + 43h]
+        and ax, 0F000h
+        cmp ax, 4000h
+        jne .changed
+        mov ax, [rslot]
+        add ax, S.dpb
+        mov dx, [rseg]
+        cmp [es:di + 45h], ax
+        jne .changed
+        cmp [es:di + 47h], dx
+        jne .changed
+        les di, [oldlink]
+        cmp [es:di], ax
+        jne .changed
+        cmp [es:di + 2], dx
+        jne .changed
+        mov cl, [numio]
+        cmp cl, [setnumio]
+        jne .changed
+        mov cl, [oldnumio]
+        mov [numio], cl
+        call files_open
+        jnc .cnext
+        mov dx, m_filesopen
+        jmp fail_drive
+.changed:
+        mov dx, m_changed
+        jmp fail_drive
+.cnext: dec byte [ord]
+        jmp .check
+
+.flush: mov ax, [rseg]                  ; its memory block: AH=49h frees
+        dec ax                          ; it at the end, when nothing can
+        mov es, ax                      ; be undone
+        mov al, [es:0]
+        cmp al, 'M'
+        je .mcb
+        cmp al, 'Z'
+        jne .badmcb
+.mcb:   mov ax, [rseg]
+        cmp [es:1], ax                  ; its own
+        je .reset
+.badmcb:
+        mov dx, m_badmcb
+        jmp fail
+.reset: mov ah, 0Dh
+        int 21h
+        cmp byte [criterr], 0
+        je .drop
+        mov dx, m_crit
+        jmp fail
+.drop:  mov bx, slots                   ; eject each, and close its image:
+.dslot: mov es, [rseg]                  ; if one will not close, it stays
+        cmp byte [es:bx + S.order], 0   ; in, and UNLOAD stops (any drive
+        je .dnext                       ; before it stays empty)
+        push bx
+        cli
+        mov byte [es:bx + S.mounted], 0
+        mov byte [es:bx + S.changed], 1
+        mov ax, 0FFFFh
+        xchg ax, [es:bx + S.imghandle]
+        sti
+        mov di, ax                      ; the handle
+        mov bx, ax
+        call res_close
+        pop bx
+        jnc .dnext
+        cli                             ; still open: it stays in
+        mov [es:bx + S.imghandle], di
+        mov byte [es:bx + S.mounted], 1
+        sti
+        mov al, [es:bx + S.drive]
+        mov [drive], al
+        mov dx, m_noclose
+        jmp fail_drive
+.dnext: add bx, S_size
+        cmp bx, slots + NSLOT * S_size
+        jb .dslot
+
+        mov byte [ord], NSLOT           ; put back, latest attached first
+.rest:  mov al, [ord]
+        test al, al
+        jz .unhook
+        mov es, [rseg]
+        call slot_by_order
+        jc .rnext
+        call get_slot                   ; now: a later one changed its link
+        cli
+        mov si, [drvoff]
+        add si, 6                       ; dpb_next_dpb
+        mov ax, [dpb + si]              ; what follows ours
+        mov dx, [dpb + si + 2]
+        mov cx, [olddpb]
+        or cx, [olddpb + 2]
+        jz .link                        ; ours was added: unlink it
+        les bx, [olddpb]                ; ours replaced one: it is back
+        mov [es:bx + si], ax
+        mov [es:bx + si + 2], dx
+        mov di, [drvoff]
+        mov byte [es:bx + di + 5], 0FFh ; dpb_first_access
+        mov ax, bx
+        mov dx, es
+.link:  les di, [oldlink]
+        mov [es:di], ax
+        mov [es:di + 2], dx
+        mov al, [drive]
+        call cds_of
+        mov si, oldcds
+        mov cx, [cdssize]
+        rep movsb
+        les bx, [lol]
+        mov al, [oldnumio]
+        mov [es:bx + 20h], al
+        mov es, [rseg]
+        mov bx, [rslot]
+        mov byte [es:bx + S.order], 0
+        sti
+.rnext: dec byte [ord]
+        jmp .rest
+
+.unhook:
+        push ds
+        mov es, [rseg]
+        lds dx, [es:old2f]
+        mov ax, 252Fh
+        int 21h
+        pop ds
+        mov es, [rseg]                  ; its PSP and memory
+        mov ah, 49h
+        int 21h
+        sbb al, al                      ; FFh: not freed
+        push ax
+        mov si, m_unloaded
+        call puts
+        pop ax
+        mov [ord], al
+        cmp byte [criterr], 0           ; DOS's drives are back either way,
+        je .freed                       ; so these are reported, as
+        mov si, m_prefix                ; failures, after the fact
+        call puts
+        mov si, m_critclose
+        call puts
+        mov si, m_nl
+        call puts
+.freed: mov dx, m_nofree
+        cmp byte [ord], 0
+        jne .nofree
+        mov al, [criterr]
+        add al, al                      ; status 2 after a disk error
+        jmp exit
+.nofree:
+        jmp fail
+
+; slot_by_order: the slot of resident copy ES attached AL-th: CF clear
+; and BX = it, or CF
+slot_by_order:
+        mov bx, slots
+        mov cx, NSLOT
+.l:     cmp [es:bx + S.order], al
+        je .f
+        add bx, S_size
+        loop .l
+        stc
+        ret
+.f:     clc
+        ret
+
+; get_slot: copy slot BX of the resident copy (rseg) into stg; rslot = BX
+get_slot:
+        mov [rslot], bx
+        push ds
+        push es
+        mov si, bx
+        push cs
+        pop es
+        mov di, stg
+        mov ds, [cs:rseg]
+        mov cx, S_size
+        rep movsb
+        pop es
+        pop ds
+        ret
+
+; cds_of: AL = drive -> ES:DI = its CDS entry
+cds_of: les di, [lol]
+        les di, [es:di + 16h]
+        xor ah, ah
+        mul word [cdssize]
+        add di, ax
+        ret
+
+; fail_drive: "vfd: MESSAGE X:", status 2 (X: = drive)
+fail_drive:
+        mov si, m_prefix
+        call puts
+        mov si, dx
+        call puts
+        mov al, ' '
+        mov [drvbuf], al
+        mov byte [drvbuf + 1], 0
+        mov si, drvbuf
+        call puts
+        mov al, [drive]
+        call putdrive
+        mov si, m_nl
+        call puts
+        mov al, 2
         jmp exit
 
 ; ----------------------------------------------------------------------
@@ -1723,15 +2306,19 @@ s_version: db '--VERSION', 0
 s_mount:   db 'MOUNT', 0
 s_eject:   db 'EJECT', 0
 s_statusw: db 'STATUS', 0
+s_unload:  db 'UNLOAD', 0
+s_replace: db '--REPLACE', 0
 
 m_usage:
-        db 'Usage: VFD MOUNT d: image', 13, 10
+        db 'Usage: VFD MOUNT d: image [--replace]', 13, 10
         db '       VFD EJECT d:', 13, 10
         db '       VFD STATUS', 13, 10
-        db 'Put a raw floppy image file in virtual drive d:, read-only.', 13, 10
-        db 'SHARE must be loaded: the image stays open, and protected,', 13, 10
-        db 'until it is ejected or replaced.', 13, 10
+        db '       VFD UNLOAD', 13, 10
+        db 'Put a raw floppy image file in virtual drive d:, read-only;', 13, 10
+        db 'two drives at most.  SHARE must be loaded: the image stays', 13, 10
+        db 'open, and protected, until it is ejected or replaced.', 13, 10
         db 13, 10
+        db '      --replace  let d: be a real floppy drive, until UNLOAD', 13, 10
         db '  -h, --help     display this help and exit', 13, 10
         db '      --version  output version information and exit', 13, 10, 0
 m_version: db 'vfd (vfd16) ', VERSION, 13, 10, 0
@@ -1748,6 +2335,7 @@ m_noopen:  db 'cannot open', 0
 m_nosft:   db 'cannot find the open file in DOS', 0
 m_notlocal: db 'the image must be on a local disk', 0
 m_selfhost: db 'the image cannot be on the drive it is put in', 0
+m_onvfd:   db 'the image cannot be on a VFD drive', 0
 m_secsize: db 'the image must be on a disk of 512-byte sectors', 0
 m_badsize: db 'not a floppy image of a standard size', 0
 m_badbpb:  db 'its boot sector', 39, 's BPB is damaged or does not match its size', 0
@@ -1758,14 +2346,27 @@ m_fatcopies: db 'the copies of the FAT disagree on the disk holding', 0
 m_readfat: db 'cannot read the FAT of the disk holding', 0
 m_readimg: db 'cannot read', 0
 m_differ:  db 'reading its sectors directly does not give the file', 0
-m_onedrive: db 'VFD serves one drive so far; EJECT and MOUNT that one', 0
+m_twodrives: db 'VFD serves two drives at most', 0
+m_badopt:  db 'unrecognized option', 0
+m_filesopen: db 'files are open on', 0
+m_filesopen2: db 'files are open on the drive', 0
+m_curdrv:  db 'the current drive is', 0
+m_changed: db 'DOS', 39, 's drives were changed after VFD attached', 0
+m_hooked:  db 'another program hooked INT 2Fh after VFD: unload it first', 0
+m_notinst1: db 'VFD is not installed', 0
+m_unloaded: db 'VFD unloaded', 13, 10, 0
+m_nofree:  db 'but DOS did not free its memory: it is lost until DOS restarts', 0
+m_critclose: db 'but a disk error was ignored closing an image', 0
+m_badmcb:  db 'VFD', 39, 's memory block is damaged: nothing was changed', 0
 m_noshare: db 'file sharing is not enforced: load SHARE first', 0
 m_noprobe: db 'cannot check that file sharing is enforced', 0
 m_crit:    db 'a disk error was ignored; nothing was changed', 0
 m_critold: db 'a disk error was ignored releasing the old image', 0
+m_closeold: db 'the old image could not be closed: it stays open until DOS restarts', 0
+m_noclose: db 'cannot close the image, so it stays in', 0
 m_lastdrive: db 'drive letter beyond LASTDRIVE', 0
 m_nochain: db 'cannot find the end of DOS', 39, 's chain of drives', 0
-m_inuse:   db 'drive is in use by DOS', 0
+m_inuse:   db 'drive is in use by DOS (only a floppy drive can be replaced, with --replace)', 0
 m_notours: db 'not a VFD drive', 0
 m_notinst: db 'VFD is not installed', 13, 10, 0
 m_empty:   db ' is empty', 13, 10, 0
@@ -1794,7 +2395,16 @@ cds:      resd 1
 cdsdpb:   resd 1
 stdbpb:   resw 1
 lol:      resd 1
-isphantom: resb 1
+isreplace: resb 1
+replace:  resb 1
+sfsize:   resw 1
+rseg:     resw 1
+rslot:    resw 1
+tdpb:     resd 1
+curdrv:   resb 1
+numio:    resb 1
+ord:      resb 1
+          resb 1
 spc:      resw 1
 shift:    resb 1
           resb 1

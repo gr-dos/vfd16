@@ -1,31 +1,32 @@
 # Memory
 
-## VFD.COM, measured (M2)
+## VFD.COM, measured (M3)
 
-`VFD.COM` stays resident in **2,160 bytes** of conventional memory.
-GR-DOS's `MEM /PROGRAM` shows `VFD  000870  Program`, and the CI test
-checks that line against the size VFD reports. It allocates no EMS,
-XMS or upper memory, frees its environment and closes its standard
-handles before going resident. It keeps one handle and one SFT entry
-(`FILES=`) for the mounted image.
+`VFD.COM` stays resident in **3,040 bytes** of conventional memory,
+serving up to two drives. GR-DOS's `MEM /PROGRAM` shows `VFD  000BE0
+Program`, and the CI test checks that line against the size VFD
+reports. It allocates no EMS, XMS or upper memory, frees its
+environment and closes its standard handles before going resident. It
+keeps one handle and one SFT entry (`FILES=`) for each mounted image.
+`VFD UNLOAD` frees all of it.
 
 | Part | Bytes |
 |---|---:|
-| PSP (kept by DOS's terminate-and-stay-resident call; it owns the image's handle) | 256 |
-| Device header, request pointer, saved stack and INT 2Fh vector, read state | 36 |
-| Mount state: 64 extents × 6 | 384 |
-| Mount state: image's full path | 128 |
-| Mount state: BPB, host DPB pointer, image handle, flags | 43 |
-| What install replaced, for unload: CDS entry, old DPB, chain link, NUMIO | 97 |
-| VFD's DPB | 40 |
-| Request header and entry points for the host driver | 40 |
-| Code: INT 2Fh, strategy, interrupt, image read, host read | 611 |
+| PSP (kept by DOS's terminate-and-stay-resident call; it owns the images' handles) | 256 |
+| Device header, request pointer, saved stack, INT 2Fh vector, IO.SYS's driver, read state, request header and entry points for the host driver | 80 |
+| Per drive (× 2): 64 extents × 6 | 768 |
+| Per drive: the image's full path | 256 |
+| Per drive: BPB, host DPB pointer, image handle, flags | 88 |
+| Per drive: what attaching replaced, for UNLOAD: CDS entry, old DPB, chain link, NUMIO, order | 200 |
+| Per drive: its DPB | 80 |
+| Code: INT 2Fh, strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 782 |
 | Driver stack | 512 |
-| Jump to the transient part, alignment, rounding to a paragraph | 13 |
-| **Total** | **2,160** |
+| Jump to the transient part, alignment, rounding to a paragraph | 18 |
+| **Total** | **3,040** |
 
-M1's prototype took 2,112 bytes; M2 adds looking up the host driver at
-every request and the image's handle.
+M1's prototype took 2,112 bytes and M2's one-drive VFD 2,160; M3 adds
+the second drive (696 bytes a drive) and the generic IOCTL CHKDSK
+needs. UNLOAD's code is in the transient part.
 
 **SHARE**, which VFD requires (design.md, D9), takes **6,304 bytes**
 (`SHARE  0018A0  Program`) on GR-DOS 0.08 with its default lock table.
@@ -41,7 +42,7 @@ the text-mode chooser:
 | Part | Bytes | Notes |
 |---|---:|---|
 | PSP | 256 | kept: it owns the images' open handles (design.md, D9) |
-| Driver: media check, BPB, read, write, host calls | 900 | M2's 611, plus write and per-unit dispatch |
+| Driver: media check, BPB, read, write, host calls | 900 | M3's 773 with per-unit dispatch, plus write |
 | Insertion: directory re-check and FAT walk through the host driver (D4, D5) | 400 | code; moved from the transient part |
 | Sector buffer for that walk | 512 | a FAT12 entry spanning two sectors is read in two steps |
 | Per drive: 64 extents, BPB, flags, name | 2 × 450 | the inserted image only; the rest are not resolved |

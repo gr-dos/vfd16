@@ -14,6 +14,16 @@
 ;      be ignored, then is done as usual, so its data look good
 ;   8  the same, but the critical error may be failed: if it is, the
 ;      read fails with error 53h
+;  16  once: a close (INT 21h AH=3Eh) made while another PSP is set with
+;      AH=50h (as VFD closes the resident copy's image handles) fails
+;      with "invalid handle" (6) without DOS seeing it: the file stays
+;      open.  AH=50h calls are taken to come in pairs, set and back.
+;  32  once: such a close first raises a critical error that may only
+;      be ignored, then is done as usual
+;  64  once: freeing a program's own PSP block (INT 21h AH=49h, ES = a
+;      block whose owner is itself, as VFD's UNLOAD frees the resident
+;      copy) fails with "memory control blocks destroyed" (7) without
+;      DOS seeing it
 ;
 ; Build: nasm -f bin -o fault.com fault.asm
 
@@ -25,6 +35,7 @@
 old21:  dd 0
 old2f:  dd 0
 mode:   db 0
+inpsp:  db 0                            ; 1: between AH=50h calls
 devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
         db 1, 'FAULT  '
 
@@ -43,7 +54,45 @@ int2f:  cmp ax, 0D700h
         iret
 .chain: jmp far [cs:old2f]
 
-int21:  cmp ax, 3D10h
+int21:  cmp ah, 50h
+        jne .close
+        xor byte [cs:inpsp], 1
+        jmp .chain
+.close: cmp ah, 3Eh
+        jne .free
+        cmp byte [cs:inpsp], 0
+        je .chain
+        test byte [cs:mode], 16
+        jz .ccrit
+        and byte [cs:mode], ~16
+        mov ax, 6
+        jmp .cf
+.ccrit: test byte [cs:mode], 32
+        jz .chain
+        and byte [cs:mode], ~32
+        push ax
+        mov ah, 26h                     ; ignore only
+        call crit
+        pop ax
+        jmp .chain
+.free:  cmp ah, 49h
+        jne .open
+        test byte [cs:mode], 64
+        jz .chain
+        push ax
+        push ds
+        mov ax, es
+        dec ax
+        mov ds, ax
+        mov ax, es
+        cmp [1], ax                     ; the block's owner: itself
+        pop ds
+        pop ax
+        jne .chain
+        and byte [cs:mode], ~64
+        mov ax, 7
+        jmp .cf
+.open:  cmp ax, 3D10h
         jne .read
         test byte [cs:mode], 2
         jz .chain
@@ -56,32 +105,12 @@ int21:  cmp ax, 3D10h
         test byte [cs:mode], 0Ch
         jz .chain
         push ax
-        push bx
-        push cx
-        push dx
-        push si
-        push di
-        push bp
-        push ds
-        push es
         mov ah, 26h                     ; read, data area, ignore allowed
         test byte [cs:mode], 8
         jz .ah
         or ah, 08h                      ; fail allowed
-.ah:    mov al, 2                       ; drive C:
-        mov di, 0Bh                     ; read fault
-        mov bp, cs
-        mov si, devh
-        int 24h
+.ah:    call crit
         cmp al, 3
-        pop es
-        pop ds
-        pop bp
-        pop di
-        pop si
-        pop dx
-        pop cx
-        pop bx
         pop ax
         jne .chain
         mov ax, 53h                     ; failed through INT 24h
@@ -91,6 +120,31 @@ int21:  cmp ax, 3D10h
         pop bp
         iret
 .chain: jmp far [cs:old21]
+
+; crit: raise a critical error, a read fault on drive C:, AH = its
+; flags; AL = the answer
+crit:   push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        mov al, 2                       ; drive C:
+        mov di, 0Bh                     ; read fault
+        mov bp, cs
+        mov si, devh
+        int 24h
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        ret
 
 resident_end:
 
