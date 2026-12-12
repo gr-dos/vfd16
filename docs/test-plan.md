@@ -13,9 +13,10 @@ cannot be meaningfully tested on it.
 | **GR-DOS, QEMU, no floppy** | GR-DOS installed on a hard disk image, booted with QEMU's floppy controller empty (`tests/grdos.sh`) | Virtual A:/B: on floppy-less hardware, the main path | Yes (M1 on) |
 | GR-DOS, QEMU, one floppy | Same, with one floppy drive attached | B: beside a physical A:; refusing A:; the single-drive alias | M3 |
 | GR-DOS, QEMU, two floppies | Same, with two | Refusing both; an explicit replace option | M3 |
-| GR-DOS on DOSBox-X's emulated 8086 (`boot` a GR-DOS image, `cputype=8086`, as fdimg16's `tests/dosbox-8086` does) | Real DOS on an 8086-only CPU | Proves no 186+ instruction slips in. NASM's `cpu 8086` also enforces this when assembling. | M2 |
+| **GR-DOS on DOSBox-X's emulated 8086** (the same hard disk booted with `boot c:`, `cputype=8086`, ended by `-time-limit`) | Real DOS on an 8086-only CPU | Proves no 186+ instruction slips in. NASM's `cpu 8086` also enforces this when assembling. Its BIOS reports a floppy drive, so D: is used | Yes (M2 on) |
+| GR-DOS, QEMU, a second hard disk | D: as a FAT12 disk, or as a FAT16 disk above 32 MB | The host filesystems VFD supports | Yes (M2 on) |
 | MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | By hand, "as feasible" |
-| Host unit tests | C (or a NASM-on-Linux harness) for pure logic: the format table, BPB checks, the FAT12/16 chain walk into extents, request-to-extent mapping | Edge cases that are slow to boot | M2, if the logic moves to C or a shared table |
+| Host unit tests | C (or a NASM-on-Linux harness) for pure logic | Edge cases that are slow to boot | Not needed so far: the logic stayed in assembly, and the boots are fast (the whole suite takes about two minutes). The request-to-extent mapping is tested in DOS instead, by reading every sector through INT 25h in runs that start and end everywhere |
 | **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8 |
 | XT / V20, physical | 83-key keyboard | Hotkey fallback, speed | M6/M8 |
 
@@ -72,35 +73,56 @@ users and developers, is in `tools/`.
   with its return address, INT 25h and INT 21h file calls counted;
 - resident size from `MEM /PROGRAM`.
 
-### M2: safe read-only image access
+### M2: safe read-only image access (in CI now)
 
-- The images of every standard size: 160K, 180K, 320K, 360K, 720K,
-  1.2M, 1.44M, 2.88M, each with a boot-sector BPB; and DOS 1 disks of
-  160K, 180K, 320K and 360K with none (standard BPB).
-- Invalid images, each refused with nothing mounted: a wrong size, a
-  zero length, a directory instead of a file; BPBs that contradict the
-  size (total sectors, and a FAT/root layout larger than the disk); each
-  field of the consistency check out of range; no BPB on a 720K+ size;
-  no BPB on a 360K whose FAT does not start with the media byte.
-- **Lifetime protection** (D9), with VFD keeping the image open: with
-  SHARE, delete, FCB delete, rename, truncate, open for writing,
-  attribute changes and COPY of a mounted image are all refused, from
-  the prompt and from a program; the image is byte-identical and its
-  cluster chain unchanged afterwards; after EJECT all of them work.
-  Without SHARE, MOUNT is refused (the probe). A second MOUNT from a new
-  VFD process, then that process exiting: the handle stays (owned by
-  the resident PSP). Many mounts and ejects: no handles or SFT entries
-  leak.
-- **Direct BIOS access**: the VFDTRACE procedure ("Direct BIOS access"
-  in design.md) on a Sierra installer, as soon as licensed media is
-  available; the hybrid INT 13h decision recorded. Done for Silpheed in
-  M1 (DOS access only; no hook needed).
-- Fragmentation: 1, 2, 64 and 65 extents (refused). The host FAT12
-  (small CF partition) and FAT16, below and above 32 MB (32-bit host
-  sectors and DOS 4 "huge" requests).
-- BIOS reads through the virtual drive via INT 25h (DOS absolute read).
-- An 8086-only CPU (DOSBox-X booting GR-DOS).
-- Unit tests of the extent mapping at extent and request boundaries.
+`tests/grdos.sh`, besides M1's steps:
+
+- **Every standard size** (160K, 180K, 320K, 360K, 720K, 1.2M, 1.44M,
+  2.88M, each with a boot-sector BPB) and **DOS 1 disks** of 160K,
+  180K, 320K and 360K with none: mounted, every sector read through INT
+  25h and compared with the image, a file copied.
+- **Invalid images**, each refused with the disk in the drive kept: a
+  wrong size, zero length, a directory; a BPB with each consistency
+  field out of range (sectors per cluster, reserved sectors, FATs, root
+  entries none or not whole sectors, media byte, FAT sectors none or
+  more than the disk) or contradicting the size; a media byte F5h; FATs
+  too small for the clusters; too many clusters for FAT12; no BPB on a
+  720K disk; no BPB on a 360K disk whose FAT does not start with its
+  media byte.
+- **Damaged host chains** (`tests/fatpoke.py`), on a FAT12 and a FAT16
+  second disk: the end of the image's chain replaced by free, reserved
+  (1, FFF0h), bad, its first cluster, or a spare cluster that then
+  ends; a loop in the middle; an early end; a second FAT that differs.
+  Each refused, the good image in the drive kept and read whole.
+- **Faults** (`tests/fault.asm`, resident, hooking INT 21h and INT 2Fh):
+  SHARE's installation check answered without SHARE, an open refused
+  with "access denied" without DOS seeing it, both, with and without
+  SHARE: never a mount. A critical error in MOUNT's reads that may only
+  be ignored, and one that may be failed: refused, with nothing
+  installed and the image not left open, or with the image in the drive
+  kept, still protected, and the refused one free.
+- **Lifetime protection** (D9), with VFD holding an image: delete, FCB
+  delete, rename, truncate, open for writing, attribute change and
+  COPY's open (HOSTOP O; COPY itself would stop at the critical error
+  prompt) are all refused, and the images are byte-identical
+  afterwards. A second MOUNT, from a new VFD process that exits, leaves
+  the new image protected and frees the old one; EJECT frees it; 40
+  MOUNTs in a row leak no handle. Without SHARE, MOUNT is refused and
+  VFD does not go resident.
+- **Fragmentation**: images in exactly 1, 2, 7 and 64 pieces (checked
+  on the host first), every sector read through INT 25h in runs of 1 to
+  19 sectors and compared; 65 pieces refused; a sector past the end not
+  found.
+- **Hosts**: FAT16 below 32 MB (C:); FAT12 (D:, a second disk); FAT16
+  above 32 MB with the images past sector 65535 (DOS 4 "huge"
+  requests); `fsck.fat` on the hosts.
+- **An 8086**: DOSBox-X booting the same disk: real A: refused, MOUNT on
+  D:, DIR, COPY, INT 25h reads of images in 7 and 64 pieces, a refused
+  BPB, EJECT.
+
+Left for later, by hand: the VFDTRACE procedure on a Sierra installer,
+when licensed media is available (Silpheed's was done in M1: DOS access
+only, no hook needed); MS-DOS 3.30 and 5.00.
 
 ### M3: A:/B: assignment
 
