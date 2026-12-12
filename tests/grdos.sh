@@ -18,10 +18,15 @@
 # The GR-DOS release is downloaded once into build/grdos and checked
 # against the SHA-256 below.
 #
+# Every boot from C: loads SHARE, which VFD requires (design.md, D9),
+# unless C:\NOSHARE.FLG exists.
+#
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13) and the tool vfdtrace, as .com files (default: build).
-# Environment: QEMU (default qemu-system-i386), KEEP=1 to keep the work
+#   bios13, rdsecs) and the tool vfdtrace, as .com files (default:
+#   build).
+# Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
+#              "none" skips the 8086 boot), KEEP=1 to keep the work
 #              directory.
 
 set -u
@@ -36,12 +41,16 @@ com=${1:-$top/vfd.com}
 bld=${2:-$top/build}
 mbr=$bld/mbr.bin
 QEMU=${QEMU:-qemu-system-i386}
+DOSBOX=${DOSBOX:-dosbox-x}
 
+if [ "$DOSBOX" != none ]; then
+    command -v "$DOSBOX" >/dev/null || { echo "$DOSBOX not found (DOSBOX=none skips it)" >&2; exit 2; }
+fi
 for t in "$QEMU" curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.fat fsck.fat; do
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/vfdtrace.com"; do
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -120,15 +129,19 @@ bytes() {
     printf '%s' "$r"
 }
 
-# mkhdd IMAGE: a 32 MB hard disk image with one active FAT16 primary
-# partition filling it (as gr-dos/fdimg16's tests make it)
-mkhdd() {
+# mkdisk IMAGE CYLINDERS FAT-BITS LABEL: a hard disk image of CYLINDERS
+# cylinders (16 heads, 63 sectors a track), with one active primary
+# partition filling it, FAT12 (type 01h) or FAT16 (type 06h), of 4
+# sectors a cluster (as gr-dos/fdimg16's tests make it)
+mkdisk() {
     rm -f "$1"
-    total=$((HD_CYLINDERS * HD_HEADS * HD_SECTORS))
+    total=$(($2 * HD_HEADS * HD_SECTORS))
     size=$((total - HD_SECTORS))
-    last=$((HD_CYLINDERS - 1))
+    last=$(($2 - 1))
+    ptype=6
+    [ "$3" = 12 ] && ptype=1
     truncate -s $((total * 512)) "$1"
-    entry="\\200\\001\\001\\000\\006$(bytes 1 $((HD_HEADS - 1)))"
+    entry="\\200\\001\\001\\000$(bytes 1 $ptype)$(bytes 1 $((HD_HEADS - 1)))"
     entry="$entry$(bytes 1 $((HD_SECTORS | (last / 256) * 64)))$(bytes 1 $((last % 256)))"
     entry="$entry$(bytes 4 $HD_SECTORS)$(bytes 4 $size)"
     # shellcheck disable=SC2059
@@ -136,12 +149,15 @@ mkhdd() {
     printf '\125\252' | dd of="$1" bs=1 seek=510 conv=notrunc 2>/dev/null
     # one reserved sector and no alignment, as DOS FORMAT lays it out:
     # MS-DOS 4.00 hangs on mkfs.fat's default, aligned layout
-    mkfs.fat -F 16 -s 4 -a -R 1 -g $HD_HEADS/$HD_SECTORS -h $HD_SECTORS \
-        -n VFDTEST --offset $HD_SECTORS "$1" $((size / 2)) >/dev/null
+    mkfs.fat -F "$3" -s 4 -a -R 1 -g $HD_HEADS/$HD_SECTORS -h $HD_SECTORS \
+        -n "$4" --offset $HD_SECTORS "$1" $((size / 2)) >/dev/null
     # MS-DOS 4.00's IO.SYS believes a hard disk's boot sector only if
     # its OEM name starts with MSDOS, IBM or OS2
     printf 'MSDOS5.0' | dd of="$1" bs=1 seek=$((HD_OFFSET + 3)) conv=notrunc 2>/dev/null
 }
+
+# mkhdd IMAGE: C:, 32 MB, FAT16 (sector numbers fit in 16 bits)
+mkhdd() { mkdisk "$1" $HD_CYLINDERS 16 VFDTEST; }
 
 crlf() { sed 's/$/\r/'; }
 
@@ -240,8 +256,81 @@ while [ $i -lt 12 ]; do
     i=$((i + 2))
 done
 mcopy -i "$hdp" frag.img ::IMAGES/FRAG.IMG || exit 2
-pieces=$(mshowfat -i "$hdp" ::IMAGES/FRAG.IMG | tr ' ' '\n' | grep -c '<')
+# extents IMAGE-ON-DISK DISK: the runs of clusters a file has
+extents() { mshowfat -i "$2" "$1" | tr ' ' '\n' | grep -c '<'; }
+pieces=$(extents ::IMAGES/FRAG.IMG "$hdp")
 check "FRAG.IMG is in pieces on C: ($pieces)" [ "$pieces" -gt 1 ]
+
+# poke IMAGE OFFSET OCTAL-BYTES...: change bytes of an image
+poke() {
+    f=$1 o=$2
+    shift 2
+    # shellcheck disable=SC2059
+    printf "$*" | dd of="$f" bs=1 seek="$o" conv=notrunc 2>/dev/null
+}
+
+# Images refused for their BPB (D10), each a 360K disk with one thing
+# wrong, and two without a BPB that are not DOS 1 disks.  Each MOUNT
+# must fail and leave the drive as it was.
+mformat -C -f 360 -v BPBBASE -i bpbbase.img :: || exit 2
+bpbcases="SPC3 RES0 FATS3 ROOT0 ROOT7 MEDIA FAT0 SYSBIG TOTAL"
+for c in $bpbcases; do
+    cp bpbbase.img "b_$c.img"
+done
+poke b_SPC3.img 13 '\003'           # sectors a cluster: not a power of two
+poke b_RES0.img 14 '\000\000'      # no reserved sector
+poke b_FATS3.img 16 '\003'          # three FATs
+poke b_ROOT0.img 17 '\000\000'     # no root directory
+poke b_ROOT7.img 17 '\007\000'     # root entries not whole sectors
+poke b_MEDIA.img 21 '\340'        # media byte E0h
+poke b_FAT0.img 22 '\000\000'      # FATs of no sectors
+poke b_SYSBIG.img 22 '\000\002'    # FATs bigger than the disk
+poke b_TOTAL.img 19 '\240\005'     # 1440 sectors, on a 720-sector disk
+# no BPB: a 720K disk, and a 360K disk whose FAT does not start FDh FFh FFh
+mformat -C -f 720 -v NOBPB -i n_720.img :: || exit 2
+poke n_720.img 11 '\000\000'
+cp bpbbase.img n_360.img
+poke n_360.img 11 '\000\000'
+poke n_360.img 512 '\371'
+: > zero.img
+for c in $bpbcases; do
+    mcopy -i "$hdp" "b_$c.img" "::IMAGES/B_$c.IMG" || exit 2
+done
+mcopy -i "$hdp" n_720.img ::IMAGES/N_720.IMG &&
+mcopy -i "$hdp" n_360.img ::IMAGES/N_360.IMG &&
+mcopy -i "$hdp" zero.img ::IMAGES/ZERO.IMG &&
+mmd -i "$hdp" ::IMAGES/ADIR.IMG || exit 2
+
+# Images in exactly 2, 64 (the most VFD takes) and 65 pieces: a 360K
+# image (180 clusters of C:'s 2 KB) copied into H holes of 2 clusters,
+# left by deleting every other file of a row, fills them in order and
+# ends in one more piece after the row.
+head -c 200000 /dev/urandom > ext.dat
+mformat -C -f 360 -v EXTENTS -i ext.img :: &&
+mcopy -i ext.img ext.dat ::EXT.DAT || exit 2
+head -c 4096 /dev/zero > pad2.dat
+mmd -i "$hdp" ::PADS || exit 2
+# holes NAME H: make H holes, then copy ext.img into them as NAME
+holes() {
+    i=0
+    while [ $i -lt $((2 * $2)) ]; do
+        mcopy -i "$hdp" pad2.dat "::PADS/$1$i.DAT" || exit 2
+        i=$((i + 1))
+    done
+    i=0
+    while [ $i -lt $((2 * $2)) ]; do
+        mdel -i "$hdp" "::PADS/$1$i.DAT" || exit 2
+        i=$((i + 2))
+    done
+    mcopy -i "$hdp" ext.img "::IMAGES/$1.IMG" || exit 2
+}
+holes EXT2 1
+holes EXT64 63
+holes EXT65 64
+for n in 2 64 65; do
+    got=$(extents "::IMAGES/EXT$n.IMG" "$hdp")
+    check "EXT$n.IMG is in $n pieces on C: ($got)" [ "$got" -eq $n ]
+done
 
 # ------------------------------------------------------------------
 # the second boot: from C:, no floppy drive
@@ -306,13 +395,30 @@ vfdtrace on >c:\o34.txt
 bios13 >c:\o35.txt
 vfdtrace dump >c:\o36.txt
 EOS
+n=37
+for c in $bpbcases; do
+    printf 'vfd mount a: c:\\images\\b_%s.img >c:\\o%s.txt\ncall rc %s\n' $c $n $n
+    n=$((n + 1))
+done >> steps.txt
+cat >> steps.txt <<'EOS'
+vfd mount a: c:\images\n_720.img >c:\o46.txt
+call rc 46
+vfd mount a: c:\images\n_360.img >c:\o47.txt
+call rc 47
+vfd mount a: c:\images\zero.img >c:\o48.txt
+call rc 48
+vfd mount a: c:\images\adir.img >c:\o49.txt
+call rc 49
+vfd status >c:\o50.txt
+dir a: >c:\o51.txt
+EOS
 rc_bat | crlf > rc.bat
 crlf < steps.txt > steps.bat
-printf '@echo off\r\npath c:\\\r\ncall steps.bat\r\noff\r\n' > autoexec.bat
+printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall steps.bat\r\noff\r\n' > autoexec.bat
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -407,6 +513,23 @@ says 36 "INT 13h floppy, from IO.SYS: read 0 write 0"
 says 36 "INT 13h floppy, direct: read 3"
 says 36 "INT 25h 1"
 says 36 "B AH=02 AL=01 DL=00 CX=0001 DX=0000 from"
+# every BPB fault, refused (D10), and the disk in the drive stays
+n=37
+for c in $bpbcases; do
+    rc $n 2
+    says $n "BPB is damaged or does not match its size"
+    n=$((n + 1))
+done
+rc 46 2
+says 46 "no BPB in its boot sector, and not a DOS 1 disk"
+rc 47 2
+says 47 "no BPB in its boot sector, and not a DOS 1 disk"
+rc 48 2
+says 48 "not a floppy image of a standard size"
+rc 49 2
+says 49 "cannot open"
+says 50 "A: is C:\\IMAGES\\PRE160.IMG"
+says 51 "TWO      DAT"
 # a change after the refused write: DOS kept no dirty buffer for A:,
 # which would make it refuse the change ("invalid disk change")
 rc 28 0
@@ -415,8 +538,10 @@ says 29 "ONLY2    DAT"
 rc 25 2
 rc 26 1
 says 26 "unrecognized command"
-# the memory it takes, as MEM sees it
-says 27 "VFD          000840     Program"
+# the memory it takes, as MEM sees it: what VFD said, rounded up to
+# a paragraph, with its PSP
+resbytes=$(tr -d '\r' < O7.TXT 2>/dev/null | sed -n 's/.*resident \([0-9]*\) bytes.*/\1/p')
+says 27 "VFD          $(printf '%06X' $(( (${resbytes:-0} + 15) / 16 * 16 )))     Program"
 tr -d '\r' < O27.TXT 2>/dev/null | grep ' VFD ' | sed 's/^ */MEM: /'
 
 # nothing was written to the images, or to anything else on C: but
@@ -437,18 +562,23 @@ dd if=$hd of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 
 # ------------------------------------------------------------------
-# bootc DIR [QEMU-FLOPPY-ARGS...]: boot a copy of the second boot's
-# disk (before.img) from C:, with DIR/steps.txt as its steps; then
-# fetch the results into DIR.  With no floppy arguments, QEMU has no
-# floppy drive.  The caller's checks then run in DIR.
+# bootc DIR [QEMU-ARGS...]: boot a copy of the second boot's disk
+# (before.img, or $BASE) from C:, with DIR/steps.txt as its steps; then
+# fetch the results into DIR.  With no QEMU arguments, QEMU has no
+# floppy drive.  NOSHARE=1: without SHARE.  The caller's checks then
+# run in DIR.
 bootc() {
     bd=$1
     shift
     [ $# -gt 0 ] || set -- -global isa-fdc.fdtypeA=none -global isa-fdc.fdtypeB=none
     mkdir -p "$bd"
-    cp before.img "$bd/hd.img"
+    cp "${BASE:-before.img}" "$bd/hd.img"
     crlf < "$bd/steps.txt" > "$bd/steps.bat"
     mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/steps.bat" :: || exit 2
+    if [ "${NOSHARE:-0}" = 1 ]; then
+        echo x > "$bd/noshare.flg"
+        mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/noshare.flg" :: || exit 2
+    fi
     timeout 300 "$QEMU" -display none -no-reboot -m 4 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
         "$@" \
@@ -510,7 +640,6 @@ head -c 368640 /dev/urandom > held.img
 for v in noshare share; do
     mkdir -p $v
     {
-        [ $v = share ] && echo 'share >c:\o0.txt'
         for h in 1:W 2:W 3:W 4:W 5:W 6:W 7:A 8:C 9:W; do
             echo "hold ${h#*:} c:\\images\\h${h%:*}.img >c:\\o${h%:*}.txt"
         done
@@ -523,6 +652,10 @@ for v in noshare share; do
         echo 'hostop O c:\images\h7.img >c:\o17.txt'
         echo 'hostop D c:\images\h8.img >c:\o18.txt'
         echo 'hostop F c:\images\h9.img >c:\o19.txt'
+        # VFD refuses to mount without SHARE
+        echo 'vfd mount a: c:\images\disk1.img >c:\o20.txt'
+        echo 'call rc 20'
+        echo 'vfd >c:\o21.txt'
     } > $v/steps.txt
     cp before.img $v.base.img
     i=1
@@ -530,9 +663,10 @@ for v in noshare share; do
         mcopy -o -i "$v.base.img@@$HD_OFFSET" held.img "::IMAGES/H$i.IMG" || exit 2
         i=$((i + 1))
     done
-    mv before.img before.keep && mv $v.base.img before.img
-    bootc $v
-    mv before.keep before.img
+    ns=0
+    [ $v = noshare ] && ns=1
+    BASE=$v.base.img NOSHARE=$ns bootc $v
+    rm -f $v.base.img
     cd $v || exit 2
     i=1
     while [ $i -le 9 ]; do
@@ -559,6 +693,10 @@ for v in noshare share; do
         says 15 "ok"
         check "no SHARE: a held image is made read-only" readonly_ H5.IMG
         check "no SHARE: a held image is deleted through an FCB" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H9.IMG 2>/dev/null"
+        # so VFD refuses to mount, and does not go resident
+        rc 20 2
+        says 20 "file sharing is not enforced: load SHARE first"
+        says 21 "VFD is not installed"
     else
         # (SHARE says nothing when it loads; the refusals show it did)
         n=11
@@ -573,9 +711,298 @@ for v in noshare share; do
         done
         check "SHARE: H5.IMG is not made read-only" sh -c "! mattrib -i 'hd.img@@$HD_OFFSET' ::IMAGES/H5.IMG | grep -q '^ *A* *R'"
         check "SHARE: no H2X.IMG" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H2X.IMG 2>/dev/null"
+        rc 20 0
     fi
     cd ..
 done
+
+# ------------------------------------------------------------------
+# VFD protecting what it mounts (D9): while an image is mounted,
+# nothing through DOS can delete, rename, truncate, open for writing,
+# change the attributes of, or even COPY it; a replaced or ejected
+# image is free again at once; a second MOUNT, from a new VFD process
+# that then exits, leaves the resident copy holding the new image; and
+# 40 MOUNTs leak no handle (FILES=30, and the resident copy's PSP has
+# 20).  COPY itself would stop at a sharing violation's critical error
+# prompt, so HOSTOP O stands in for it: the same open, failed.
+
+mkdir -p protect
+{
+    echo 'vfd mount a: c:\images\disk1.img >c:\o1.txt'
+    echo 'call rc 1'
+    n=2
+    for op in D F R T W X O; do
+        if [ $op = R ]; then
+            echo "hostop R c:\\images\\disk1.img c:\\images\\d1x.img >c:\\o$n.txt"
+        else
+            echo "hostop $op c:\\images\\disk1.img >c:\\o$n.txt"
+        fi
+        n=$((n + 1))
+    done
+    echo 'dir a: >c:\o9.txt'
+    echo 'vfd mount a: c:\images\disk2.img >c:\o10.txt'
+    echo 'call rc 10'
+    echo 'hostop D c:\images\disk2.img >c:\o11.txt'
+    echo 'hostop R c:\images\disk1.img c:\images\d1x.img >c:\o12.txt'
+    echo 'hostop R c:\images\d1x.img c:\images\disk1.img >c:\o13.txt'
+    echo 'dir a: >c:\o14.txt'
+    echo 'vfd eject a: >c:\o15.txt'
+    echo 'hostop W c:\images\disk2.img >c:\o16.txt'
+    echo 'for %%i in (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) do vfd mount a: c:\images\disk2.img >nul'
+    echo 'for %%i in (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) do vfd mount a: c:\images\disk1.img >nul'
+    echo 'vfd mount a: c:\images\pre160.img >c:\o17.txt'
+    echo 'call rc 17'
+    echo 'dir a: >c:\o18.txt'
+    echo 'hostop D c:\images\pre160.img >c:\o19.txt'
+    echo 'hostop O c:\images\disk1.img >c:\o20.txt'
+    echo 'hostop O c:\images\disk2.img >c:\o21.txt'
+} > protect/steps.txt
+bootc protect
+cd protect || exit 2
+rc 1 0
+n=2
+for op in delete FCB-delete rename truncate open-for-writing make-read-only open-like-COPY; do
+    says $n "error"
+    n=$((n + 1))
+done
+says 9 "ONE      DAT"
+rc 10 0
+says 11 "error"
+says 12 "ok"
+says 13 "ok"
+says 14 "ONLY2    DAT"
+says 15 "A: ejected"
+says 16 "ok"
+rc 17 0
+says 18 "TWO      DAT"
+says 19 "error"
+says 20 "ok"
+says 21 "ok"
+for f in DISK1 DISK2 PRE160; do
+    rm -f got.img
+    mcopy -n -i "hd.img@@$HD_OFFSET" "::IMAGES/$f.IMG" got.img
+    check "protect: $f.IMG is unchanged" cmp -s got.img ../$(echo $f | tr 'A-Z' 'a-z').img
+done
+check "protect: DISK1.IMG is not read-only" \
+    sh -c "! mattrib -i 'hd.img@@$HD_OFFSET' ::IMAGES/DISK1.IMG | grep -q '^ *A* *R'"
+dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "protect: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+cd ..
+
+# ------------------------------------------------------------------
+# Extents (INT 25h): every sector of images in 1, 2, 7, 64 and 65
+# pieces, read with INT 25h in runs of 1 to 19 sectors, so that runs
+# start and end everywhere across the pieces, must be the image; 65
+# pieces is refused.
+
+mkdir -p ext
+cat > ext/steps.txt <<'EOS'
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+rdsecs a: 2880 c:\out\disk1.bin >c:\o2.txt
+vfd mount a: c:\images\ext2.img >c:\o3.txt
+rdsecs a: 720 c:\out\ext2.bin >c:\o4.txt
+vfd mount a: c:\images\frag.img >c:\o5.txt
+rdsecs a: 1440 c:\out\frag.bin >c:\o6.txt
+vfd mount a: c:\images\ext64.img >c:\o7.txt
+rdsecs a: 720 c:\out\ext64.bin >c:\o8.txt
+copy a:\ext.dat c:\out\ext.dat >c:\o9.txt
+vfd mount a: c:\images\ext65.img >c:\o10.txt
+call rc 10
+rdsecs a: 721 c:\out\past.bin >c:\o11.txt
+call rc 11
+EOS
+bootc ext
+cd ext || exit 2
+for x in 1:DISK1:2880:1:disk1 3:EXT2:720:2:ext 5:FRAG:1440:$pieces:frag 7:EXT64:720:64:ext; do
+    st=${x%%:*} r=${x#*:}
+    f=${r%%:*} r=${r#*:}
+    secs=${r%%:*} r=${r#*:}
+    n=${r%%:*} img=${r#*:}
+    says $st "A: is C:\\IMAGES\\$f.IMG, $secs sectors in $n extents on C:"
+    says $((st + 1)) "read $secs"
+    check "INT 25h: every sector of $f.IMG" cmp -s "OUT/$f.BIN" "../$img.img"
+done
+check "COPY from the image in 64 pieces" cmp -s OUT/EXT.DAT ../ext.dat
+rc 10 2
+says 10 "too fragmented (more than 64 pieces)"
+# the image in 64 pieces is still in the drive, and a sector past its
+# end is not found (error 8, through INT 25h's AL)
+rc 11 2
+says 11 "error at"
+cd ..
+
+# ------------------------------------------------------------------
+# Other hosts, with a second hard disk as D:: FAT12, and FAT16 bigger
+# than 32 MB with the images beyond its first 65536 sectors, so that
+# VFD asks IO.SYS for them with 32-bit sector numbers (DOS 4's "huge"
+# requests).  The images of every standard size, and the DOS 1 disks
+# with no BPB, are on the big disk.
+
+D2_ARGS='-global isa-fdc.fdtypeA=none -global isa-fdc.fdtypeB=none'
+# d2boot DIR: bootc with DIR/hd2.img as the second hard disk
+d2boot() {
+    # shellcheck disable=SC2086
+    bootc "$1" $D2_ARGS \
+        -drive "file=$1/hd2.img,if=none,format=raw,id=hd1" \
+        -device "ide-hd,drive=hd1,bus=ide.0,unit=1,cyls=$2,heads=$HD_HEADS,secs=$HD_SECTORS"
+}
+
+mkdir -p fat12
+mkdisk fat12/hd2.img 16 12 FAT12 || exit 2
+d2p="fat12/hd2.img@@$HD_OFFSET"
+mmd -i "$d2p" ::IMAGES || exit 2
+mcopy -i "$d2p" disk1.img ::IMAGES/DISK1.IMG &&
+mcopy -i "$d2p" frag.img ::IMAGES/FRAG.IMG || exit 2
+cat > fat12/steps.txt <<'EOS'
+vfd mount a: d:\images\disk1.img >c:\o1.txt
+call rc 1
+rdsecs a: 2880 c:\out\disk1.bin >c:\o2.txt
+vfd mount a: d:\images\frag.img >c:\o3.txt
+call rc 3
+rdsecs a: 1440 c:\out\frag.bin >c:\o4.txt
+copy a:\big.dat c:\out\big.dat >c:\o5.txt
+EOS
+d2boot fat12 16
+cd fat12 || exit 2
+rc 1 0
+says 1 "A: is D:\\IMAGES\\DISK1.IMG, 2880 sectors in 1 extents on D:"
+check "FAT12 host: every sector of DISK1.IMG" cmp -s OUT/DISK1.BIN ../disk1.img
+rc 3 0
+check "FAT12 host: every sector of FRAG.IMG" cmp -s OUT/FRAG.BIN ../frag.img
+check "FAT12 host: COPY" cmp -s OUT/BIG.DAT ../big.dat
+cd ..
+
+BIG_CYLINDERS=130
+mkdir -p big
+mkdisk big/hd2.img $BIG_CYLINDERS 16 BIG || exit 2
+d2p="big/hd2.img@@$HD_OFFSET"
+head -c 36000000 /dev/zero > fill.dat
+mcopy -i "$d2p" fill.dat ::FILL.DAT || exit 2
+rm -f fill.dat
+mmd -i "$d2p" ::IMAGES ::OUT || exit 2
+formats="160 180 320 360 720 1200 1440 2880"
+for k in $formats; do
+    head -c 9000 /dev/urandom > "f$k.dat"
+    mformat -C -f $k -v "F$k" -i "f$k.img" :: &&
+    mcopy -i "f$k.img" "f$k.dat" ::F.DAT &&
+    mcopy -i "$d2p" "f$k.img" "::IMAGES/F$k.IMG" || exit 2
+done
+for k in 160 180 320 360; do
+    mformat -C -f $k -v "D$k" -i "d$k.img" :: &&
+    mcopy -i "d$k.img" "f$k.dat" ::F.DAT || exit 2
+    poke "d$k.img" 11 '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'
+    mcopy -i "$d2p" "d$k.img" "::IMAGES/D$k.IMG" || exit 2
+done
+# the first sector of F160.IMG, on the disk: past sector 65535?
+clus=$(mshowfat -i "$d2p" ::IMAGES/F160.IMG | sed 's/^[^<]*<\([0-9]*\).*/\1/')
+# FAT16, 1 reserved sector, 2 FATs, 512 root entries: the data area
+fatsecs=$(od -An -tu2 -j $((HD_OFFSET + 22)) -N2 big/hd2.img | tr -d ' ')
+first=$(( 1 + 2 * fatsecs + 32 + (clus - 2) * 4 ))
+check "the images on the big disk are past its sector 65535 ($first)" [ "$first" -gt 65535 ]
+{
+    n=1
+    for k in $formats; do
+        secs=$((k * 2))
+        printf '%s\n' "vfd mount a: d:\\images\\f$k.img >c:\\o$n.txt"
+        printf '%s\n' "call rc $n"
+        printf '%s\n' "rdsecs a: $secs d:\\out\\f$k.bin >c:\\o$((n + 1)).txt"
+        printf '%s\n' "copy a:\\f.dat d:\\out\\f$k.dat >c:\\o$((n + 2)).txt"
+        n=$((n + 3))
+    done
+    for k in 160 180 320 360; do
+        secs=$((k * 2))
+        printf '%s\n' "vfd mount a: d:\\images\\d$k.img >c:\\o$n.txt"
+        printf '%s\n' "call rc $n"
+        printf '%s\n' "rdsecs a: $secs d:\\out\\d$k.bin >c:\\o$((n + 1)).txt"
+        printf '%s\n' "copy a:\\f.dat d:\\out\\d$k.dat >c:\\o$((n + 2)).txt"
+        n=$((n + 3))
+    done
+} > big/steps.txt
+d2boot big $BIG_CYLINDERS
+cd big || exit 2
+rm -rf OUT2
+mkdir OUT2
+mcopy -s -n -i "hd2.img@@$HD_OFFSET" '::OUT/*' OUT2/ 2>/dev/null
+n=1
+for k in $formats; do
+    rc $n 0
+    says $n "A: is D:\\IMAGES\\F$k.IMG, $((k * 2)) sectors in 1 extents on D:"
+    check "big host: every sector of F$k.IMG" cmp -s "OUT2/F$k.BIN" "../f$k.img"
+    check "big host: COPY from F$k.IMG" cmp -s "OUT2/F$k.DAT" "../f$k.dat"
+    n=$((n + 3))
+done
+for k in 160 180 320 360; do
+    rc $n 0
+    says $n "A: is D:\\IMAGES\\D$k.IMG, $((k * 2)) sectors"
+    check "DOS 1 $k K disk: every sector" cmp -s "OUT2/D$k.BIN" "../d$k.img"
+    check "DOS 1 $k K disk: COPY" cmp -s "OUT2/D$k.DAT" "../f$k.dat"
+    n=$((n + 3))
+done
+dd if=hd2.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "big host passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+rm -f part.img
+cd ..
+
+# ------------------------------------------------------------------
+# An 8086: the same GR-DOS disk booted in DOSBox-X with cputype=8086,
+# where an instruction newer than the 8086 is an illegal opcode.  Its
+# BIOS reports a floppy drive, so A: is real and VFD refuses it; D:, a
+# new letter, is used.  DOSBox-X has no exit port: it runs for a fixed
+# time (-time-limit, which writes the disk out), and the steps' last
+# output says they all ran.
+
+if [ "$DOSBOX" != none ]; then
+    mkdir -p i8086
+    cat > i8086/steps.txt <<'EOS'
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+vfd mount d: c:\images\frag.img >c:\o2.txt
+call rc 2
+dir d: >c:\o3.txt
+copy d:\big.dat c:\out\big.dat >c:\o4.txt
+rdsecs d: 1440 c:\out\frag.bin >c:\o5.txt
+vfd mount d: c:\images\ext64.img >c:\o6.txt
+rdsecs d: 720 c:\out\ext64.bin >c:\o7.txt
+vfd mount d: c:\images\b_spc3.img >c:\o8.txt
+call rc 8
+vfd eject d: >c:\o9.txt
+vfd mount d: c:\images\pre160.img >c:\o10.txt
+dir d: >c:\o11.txt
+echo done >c:\o12.txt
+EOS
+    cp before.img i8086/hd.img
+    crlf < i8086/steps.txt > i8086/steps.bat
+    mcopy -o -i "i8086/hd.img@@$HD_OFFSET" i8086/steps.bat :: || exit 2
+    (
+        cd i8086 || exit 2
+        SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 \
+            "$DOSBOX" -defaultconf -nogui -nomenu -fastlaunch -time-limit 90 \
+            -set cputype=8086 -set core=normal -set "cpu cycles=max" \
+            -set "dos hard drive data rate limit=0" \
+            -c "imgmount 2 hd.img -size 512,$HD_SECTORS,$HD_HEADS,$HD_CYLINDERS -fs none" \
+            -c "boot c:" >dosbox.log 2>&1
+        mcopy -n -i "hd.img@@$HD_OFFSET" '::R*.TXT' '::O*.TXT' . 2>/dev/null
+        rm -rf OUT
+        mcopy -s -n -i "hd.img@@$HD_OFFSET" ::OUT . 2>/dev/null
+    )
+    cd i8086 || exit 2
+    says 12 "done"
+    check "8086: DOSBox-X emulates an 8086" grep -q '8086 cpu type' dosbox.log
+    rc 1 2
+    says 1 "drive is in use by DOS"
+    rc 2 0
+    says 2 "D: is C:\\IMAGES\\FRAG.IMG, 1440 sectors in $pieces extents on C:"
+    says 3 "BIG      DAT"
+    check "8086: COPY" cmp -s OUT/BIG.DAT ../big.dat
+    says 5 "read 1440"
+    check "8086: every sector of FRAG.IMG" cmp -s OUT/FRAG.BIN ../frag.img
+    says 6 "720 sectors in 64 extents"
+    check "8086: every sector of EXT64.IMG" cmp -s OUT/EXT64.BIN ../ext.img
+    rc 8 2
+    says 9 "D: ejected"
+    says 11 "TWO      DAT"
+    cd ..
+fi
 
 # ------------------------------------------------------------------
 # VFDTRACE on a real floppy drive: DOS's own access to A: reaches the

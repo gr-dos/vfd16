@@ -1,26 +1,34 @@
-# Memory (M1)
+# Memory
 
-## The prototype, measured
+## VFD.COM, measured (M2)
 
-`VFD.COM` stays resident in **2,112 bytes** of conventional memory.
-GR-DOS's `MEM /PROGRAM` shows `VFD  000840  Program`, and the CI test
-checks that line. It allocates no EMS, XMS or upper memory, and frees
-its environment before going resident.
+`VFD.COM` stays resident in **2,160 bytes** of conventional memory.
+GR-DOS's `MEM /PROGRAM` shows `VFD  000870  Program`, and the CI test
+checks that line against the size VFD reports. It allocates no EMS,
+XMS or upper memory, frees its environment and closes its standard
+handles before going resident. It keeps one handle and one SFT entry
+(`FILES=`) for the mounted image.
 
 | Part | Bytes |
 |---|---:|
-| PSP (kept by DOS's terminate-and-stay-resident call) | 256 |
+| PSP (kept by DOS's terminate-and-stay-resident call; it owns the image's handle) | 256 |
 | Device header, request pointer, saved stack and INT 2Fh vector, read state | 36 |
 | Mount state: 64 extents × 6 | 384 |
 | Mount state: image's full path | 128 |
-| Mount state: BPB, host driver entry points, flags | 46 |
+| Mount state: BPB, host DPB pointer, image handle, flags | 43 |
 | What install replaced, for unload: CDS entry, old DPB, chain link, NUMIO | 97 |
 | VFD's DPB | 40 |
-| Request header for the host driver | 32 |
-| Code: INT 2Fh, strategy, interrupt, image read, host read | 577 |
+| Request header and entry points for the host driver | 40 |
+| Code: INT 2Fh, strategy, interrupt, image read, host read | 611 |
 | Driver stack | 512 |
-| Jump to the transient part, alignment | 4 |
-| **Total** | **2,112** |
+| Jump to the transient part, alignment, rounding to a paragraph | 13 |
+| **Total** | **2,160** |
+
+M1's prototype took 2,112 bytes; M2 adds looking up the host driver at
+every request and the image's handle.
+
+**SHARE**, which VFD requires (design.md, D9), takes **6,304 bytes**
+(`SHARE  0018A0  Program`) on GR-DOS 0.08 with its default lock table.
 
 The transient part (command parsing, FAT walk, verification, 8 KB of
 compare buffers) is freed when the program goes resident.
@@ -33,7 +41,7 @@ the text-mode chooser:
 | Part | Bytes | Notes |
 |---|---:|---|
 | PSP | 256 | kept: it owns the images' open handles (design.md, D9) |
-| Driver: media check, BPB, read, write, host calls | 900 | prototype's 577, plus write and per-unit dispatch |
+| Driver: media check, BPB, read, write, host calls | 900 | M2's 611, plus write and per-unit dispatch |
 | Insertion: directory re-check and FAT walk through the host driver (D4, D5) | 400 | code; moved from the transient part |
 | Sector buffer for that walk | 512 | a FAT12 entry spanning two sectors is read in two steps |
 | Per drive: 64 extents, BPB, flags, name | 2 × 450 | the inserted image only; the rest are not resolved |
@@ -46,8 +54,8 @@ the text-mode chooser:
 | Stack | 512 | |
 | **Total** | **≈ 8.2 KB** | likely 6–9 KB depending on catalog and window size |
 
-Outside VFD: **SHARE** is required (D9), and takes its own conventional
-memory (measured in M2). Each mounted image holds one SFT entry
+Outside VFD: **SHARE** is required (D9), and takes 6,304 bytes on
+GR-DOS. Each mounted image holds one SFT entry
 (`FILES=`). A hybrid INT 13h hook, if "Direct BIOS access" finds it is
 needed, would add roughly 500 bytes.
 

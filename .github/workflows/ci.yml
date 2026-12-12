@@ -18,10 +18,11 @@ jobs:
           path: build/grdos
           key: grdos-${{ hashFiles('tests/grdos.sh') }}
 
-      - name: Install NASM, QEMU and the FAT tools
+      # DOSBox-X boots the same GR-DOS disk as an 8086.
+      - name: Install NASM, QEMU, DOSBox-X and the FAT tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y nasm qemu-system-x86 mtools dosfstools
+          sudo apt-get install -y nasm qemu-system-x86 dosbox-x mtools dosfstools
 
       - name: Build
         run: make

@@ -1,8 +1,7 @@
-; vfd.asm - VFD.COM, the M1 feasibility prototype of vfd16
+; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M2: read-only)
 ;
 ; A resident, read-only virtual floppy drive for real-mode DOS, backed by
-; a raw floppy image file on a local FAT12/FAT16 hard disk.  It answers
-; the questions M1 asks with working code rather than argument (see
+; a raw floppy image file on a local FAT12/FAT16 hard disk (see
 ; docs/design.md):
 ;
 ;   * A drive letter, including A: on a machine with no floppy drive:
@@ -25,14 +24,21 @@
 ;     own block device driver: no INT 21h, INT 25h or INT 13h from
 ;     inside a DOS request.
 ;
+;   * The image stays where the extents say for as long as it is
+;     mounted (design.md, D9): VFD keeps it open, from the resident
+;     copy's PSP, denying others write access, and MOUNT refuses unless
+;     DOS enforces that (SHARE).  Then nothing that goes through DOS can
+;     delete, truncate, rename or rewrite it, so its clusters can't be
+;     given to another file.
+;
 ;   * Media change: MOUNT of another image on the same drive, and EJECT,
 ;     make the next media check answer "changed", so DOS drops its
 ;     buffers and asks for the new BPB, which may be of another format.
 ;
 ; Writes are refused with "write protect".  Only one drive at a time.
 ; There is no unload, no hotkey and no chooser: those are later
-; milestones.  Needs DOS 3.10 or later (the CDS); tested on GR-DOS
-; (MS-DOS 4.00).
+; milestones.  Needs DOS 3.10 or later (the CDS) and SHARE; tested on
+; GR-DOS (MS-DOS 4.00).
 ;
 ; Build: nasm -f bin -DVERSION='"0.01"' -o vfd.com vfd.asm
 ;
@@ -82,12 +88,11 @@ mounted:  db 0                  ; 1: an image is in the drive
 changed:  db 0                  ; 1: the next media check says "changed"
 drive:    db 0FFh               ; our drive (0 = A:)
 hostdrv:  db 0                  ; the drive the image is on
-hstrat:   dd 0                  ; host driver's strategy entry
-hintr:    dd 0                  ; host driver's interrupt entry
-hostunit: db 0
-hostmed:  db 0
-hosthuge: db 0                  ; host takes 32-bit sector numbers
-          db 0
+hostunit: db 0                  ; its unit on its driver
+hostdpb:  dd 0                  ; its DPB, where the driver is looked up
+                                ; at every request (design.md, D11 S2)
+dpbdrv:   dw 0                  ; dpb_driver_addr's offset in a DPB
+imghandle: dw 0FFFFh            ; the image, open in the resident PSP
 imgsecs:  dw 0                  ; sectors in the image
 nextent:  dw 0
 extents:  times MAXEXT * 6 db 0 ; dword host sector, word count
@@ -103,6 +108,8 @@ oldnumio: db 0                  ; the number of block drives
 
 dpb:      times 40 db 0         ; our drive's DPB (DOS keeps it up to date)
 hostpkt:  times 32 db 0         ; request header for the host driver
+hstrat:   dd 0                  ; the host driver's entries, for one call
+hintr:    dd 0
 
 ; ----------------------------------------------------------------------
 ; INT 2Fh: AH=MPX_ID AL=0 is the installation check.  Answers AL=FFh,
@@ -295,8 +302,8 @@ img_read:
 
 ; ----------------------------------------------------------------------
 ; host_read: read CX sectors from host sector DX:AX to ES:DI by calling
-; the host drive's device driver.  DS = CS.  CF and AL = error code on
-; failure.  Preserves BX, CX, DX, SI, DI, ES.
+; the host drive's device driver, looked up in its DPB now.  DS = CS.
+; CF and AL = error code on failure.  Preserves BX, CX, DX, SI, DI, ES.
 
 host_read:
         push bx
@@ -311,8 +318,6 @@ host_read:
         mov [hostpkt + 1], bl
         mov byte [hostpkt + 2], 4       ; INPUT
         mov word [hostpkt + 3], 0
-        mov bl, [hostmed]
-        mov [hostpkt + 0Dh], bl
         mov [hostpkt + 0Eh], di
         mov [hostpkt + 10h], es
         mov [hostpkt + 12h], cx
@@ -320,14 +325,25 @@ host_read:
         mov word [hostpkt + 18h], 0
         mov [hostpkt + 1Ah], ax
         mov [hostpkt + 1Ch], dx
+        les si, [hostdpb]
+        mov bx, [dpbdrv]
+        mov cl, [es:si + bx + 4]        ; dpb_media
+        mov [hostpkt + 0Dh], cl
+        les si, [es:si + bx]            ; the driver's header
+        mov cx, [es:si + 6]
+        mov [hstrat], cx
+        mov [hstrat + 2], es
+        mov cx, [es:si + 8]
+        mov [hintr], cx
+        mov [hintr + 2], es
         test dx, dx
         jnz .huge
         cmp ax, 0FFFFh
         je .huge
         mov [hostpkt + 14h], ax
         jmp .call
-.huge:  cmp byte [hosthuge], 0
-        je .nf
+.huge:  test word [es:si + 4], 2        ; 32-bit sector numbers
+        jz .nf
         mov word [hostpkt + 14h], 0FFFFh
 .call:  push ds
         push cs
@@ -514,6 +530,71 @@ find_resident:
         ret
 
 ; ----------------------------------------------------------------------
+; Ctrl-C and critical errors while VFD runs a command: Ctrl-C is ignored,
+; and a critical error fails the call (or is ignored, if DOS does not
+; allow failing it), so DOS never aborts the process.  That matters
+; because VFD sometimes makes the resident copy's PSP the current one,
+; to open or close the image there; an abort then would end the
+; resident copy.  DOS puts both vectors back from the PSP at exit.
+
+int23:  iret
+
+int24:  mov al, 3                       ; fail
+        test ah, 08h
+        jnz .r
+        mov al, 0                       ; ignore
+        test ah, 20h
+        jnz .r
+        mov al, 3
+.r:     iret
+
+guard:  mov dx, int23
+        mov ax, 2523h
+        int 21h
+        mov dx, int24
+        mov ax, 2524h
+        int 21h
+        ret
+
+; res_open: open imgpath read-only, denying write, in the resident
+; copy's PSP (segment ES).  CF, or AX = the handle there.
+res_open:
+        push bx
+        push dx
+        mov bx, es
+        mov ah, 50h
+        int 21h
+        mov dx, imgpath
+        mov ax, 3D20h
+        int 21h
+        pushf
+        push ax
+        mov bx, cs
+        mov ah, 50h
+        int 21h
+        pop ax
+        popf
+        pop dx
+        pop bx
+        ret
+
+; res_close: close handle BX of the resident copy's PSP (segment ES)
+res_close:
+        cmp bx, 0FFFFh
+        je .r
+        push bx
+        mov bx, es
+        mov ah, 50h
+        int 21h
+        pop bx
+        mov ah, 3Eh
+        int 21h
+        mov bx, cs
+        mov ah, 50h
+        int 21h
+.r:     ret
+
+; ----------------------------------------------------------------------
 ; VFD MOUNT d: image
 
 cmd_mount:
@@ -526,6 +607,7 @@ cmd_mount:
 .n3:    mov si, [argv + 2]
         call parse_drive
         mov [drive], al
+        call guard
 
         ; the image's full name
         mov si, [argv + 4]
@@ -543,8 +625,10 @@ cmd_mount:
         mov ah, 0Dh
         int 21h
 
+        ; open it denying others write access, so that from now on no
+        ; one can change it through DOS (if sharing is enforced, below)
         mov dx, imgpath
-        mov ax, 3D00h
+        mov ax, 3D20h
         int 21h
         jnc .opened
         mov dx, m_noopen
@@ -552,8 +636,27 @@ cmd_mount:
 .opened:
         mov [handle], ax
 
+        ; is sharing enforced?  Open it again, denying all: that must
+        ; be refused while our handle is open.  Nothing is written.
+        mov dx, imgpath
+        mov ax, 3D10h
+        int 21h
+        jc .shared
+        mov bx, ax                      ; it was not: no SHARE
+        mov ah, 3Eh
+        int 21h
+        mov dx, m_noshare
+        jmp fail_close
+.shared:
+        cmp ax, 5                       ; access denied: the sharing
+        je .sft                         ; violation, as DOS reports it
+        cmp ax, 20h                     ; after INT 24h's Fail
+        je .sft
+        mov dx, m_noprobe
+        jmp fail_close
+
         ; the file's system file table entry
-        mov bx, ax
+.sft:   mov bx, [handle]
         mov ax, 1220h
         int 2Fh
         jc .nosft
@@ -561,10 +664,11 @@ cmd_mount:
         xor bh, bh
         mov ax, 1216h
         int 2Fh
-        jnc .sft
+        jnc .gotsft
 .nosft: mov dx, m_nosft
         jmp fail_close
-.sft:   mov ax, [es:di + 5]             ; sf_flags
+.gotsft:
+        mov ax, [es:di + 5]             ; sf_flags
         test ax, 8080h                  ; remote, or a device
         jz .local
         mov dx, m_notlocal
@@ -582,14 +686,14 @@ cmd_mount:
         mov [fsize], ax
         mov [fsize + 2], dx
         les si, [es:di + 7]             ; sf_devptr: the host's DPB
-        mov [hdpb], si
-        mov [hdpb + 2], es
+        mov [hostdpb], si
+        mov [hostdpb + 2], es
 
         ; the image: its size, then its BPB
         call image_geometry
 
         ; the host drive, from its DPB
-        les si, [hdpb]
+        les si, [hostdpb]
         cmp word [es:si + 2], 512
         je .s512
         mov dx, m_secsize
@@ -608,28 +712,12 @@ cmd_mount:
         mov [firstsec], ax
         mov ax, [es:si + 0Dh]
         mov [maxclus], ax
-        mov bx, [drvoff]
-        mov al, [es:si + bx + 4]
-        mov [hostmed], al
-        les si, [es:si + bx]            ; the host's device header
-        mov ax, [es:si + 6]
-        mov [hstrat], ax
-        mov [hstrat + 2], es
-        mov ax, [es:si + 8]
-        mov [hintr], ax
-        mov [hintr + 2], es
-        mov byte [hosthuge], 0
-        test word [es:si + 4], 2
-        jz .small
-        mov byte [hosthuge], 1
-.small:
+        mov ax, [drvoff]
+        mov [dpbdrv], ax
         push cs
         pop es
         call find_extents
         call verify
-        mov bx, [handle]
-        mov ah, 3Eh
-        int 21h
 
         mov byte [mounted], 1
         mov byte [changed], 1
@@ -642,15 +730,26 @@ cmd_mount:
         cmp al, [drive]
         je .same
         mov dx, m_onedrive
-        jmp fail
-.same:  mov ah, 0Dh
+        jmp fail_close
+.same:  call res_open                   ; the resident copy's own handle
+        jnc .resopen
+        mov dx, m_noopen
+        jmp fail_close
+.resopen:
+        mov [imghandle], ax
+        mov ah, 0Dh
         int 21h
+        mov bx, [es:imghandle]          ; the old image's handle
         mov si, state
         mov di, si
         mov cx, state_end - state
         cli
         rep movsb
         sti
+        call res_close                  ; closed only now: no gap
+        mov bx, [handle]
+        mov ah, 3Eh
+        int 21h
         jmp mounted_msg
 
 ; first MOUNT: become the drive and stay resident
@@ -661,7 +760,7 @@ install:
         cmp al, [es:bx + 21h]           ; LASTDRIVE
         jb .inrange
         mov dx, m_lastdrive
-        jmp fail
+        jmp fail_close
 .inrange:
         les di, [es:bx + 16h]           ; the CDS array
         xor ah, ah
@@ -694,7 +793,7 @@ install:
         cmp ax, [olddpb + 2]
         je .free
 .used:  mov dx, m_inuse
-        jmp fail
+        jmp fail_close
 .free:  ; keep DOS's entry, for an unload to put back
         push ds
         push es
@@ -728,7 +827,7 @@ install:
         call link_dpb
         jnc .linked
         mov dx, m_nochain
-        jmp fail
+        jmp fail_close
 .linked:
 
         mov ax, 3500h + 2Fh
@@ -774,6 +873,17 @@ install:
         mov si, m_bytes
         call puts
 
+        ; this PSP stays, and keeps the image open: its handle is ours
+        mov ax, [handle]
+        mov [imghandle], ax
+        xor bx, bx                      ; the standard handles go: they
+.std:   cmp bx, [handle]                ; would keep whatever they were
+        je .skip                        ; redirected to open for ever
+        mov ah, 3Eh
+        int 21h
+.skip:  inc bx
+        cmp bx, 5
+        jb .std
         mov es, [2Ch]                   ; the environment
         mov ah, 49h
         int 21h
@@ -1280,12 +1390,16 @@ cmd_eject:
         mov al, [es:drive]
         cmp al, [drive]
         jne .notours
+        call guard
         mov ah, 0Dh
         int 21h
         cli
         mov byte [es:mounted], 0
         mov byte [es:changed], 1
+        mov bx, 0FFFFh
+        xchg bx, [es:imghandle]
         sti
+        call res_close                  ; the image is free again
         mov al, [drive]
         call putdrive
         mov si, m_ejected
@@ -1482,7 +1596,8 @@ m_usage:
         db '       VFD EJECT d:', 13, 10
         db '       VFD STATUS', 13, 10
         db 'Put a raw floppy image file in virtual drive d:, read-only.', 13, 10
-        db '(vfd16 M1 feasibility prototype.)', 13, 10
+        db 'SHARE must be loaded: the image stays open, and protected,', 13, 10
+        db 'until it is ejected or replaced.', 13, 10
         db 13, 10
         db '  -h, --help     display this help and exit', 13, 10
         db '      --version  output version information and exit', 13, 10, 0
@@ -1509,7 +1624,9 @@ m_badchain: db 'its clusters in the FAT do not match its size', 0
 m_readfat: db 'cannot read the FAT of the disk holding', 0
 m_readimg: db 'cannot read', 0
 m_differ:  db 'reading its sectors directly does not give the file', 0
-m_onedrive: db 'the prototype serves one drive; EJECT and MOUNT that one', 0
+m_onedrive: db 'VFD serves one drive so far; EJECT and MOUNT that one', 0
+m_noshare: db 'file sharing is not enforced: load SHARE first', 0
+m_noprobe: db 'cannot check that file sharing is enforced', 0
 m_lastdrive: db 'drive letter beyond LASTDRIVE', 0
 m_nochain: db 'cannot find the end of DOS', 39, 's chain of drives', 0
 m_inuse:   db 'drive is in use by DOS', 0
@@ -1536,7 +1653,6 @@ argv:     resw 4
 handle:   resw 1
 firclus:  resw 1
 fsize:    resd 1
-hdpb:     resd 1
 cds:      resd 1
 cdsdpb:   resd 1
 stdbpb:   resw 1
