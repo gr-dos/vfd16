@@ -6,10 +6,11 @@ floppy image files on a hard disk or CF card served as a real `A:` or
 drive while a program (an installer asking for disk 2) keeps running.
 The plan is [issue #1](https://github.com/gr-dos/vfd16/issues/1).
 
-**Status: M2, safe read-only image access.** `VFD.COM` serves a raw
-floppy image as a read-only drive, and protects the image on the host
-while it is mounted. The disk chooser, hotkey and writable media are
-milestones M3 to M8, so it is not yet the tool the issue asks for:
+**Status: M3, A:/B: assignment.** `VFD.COM` serves raw floppy images
+as up to two read-only drives, `A:` and `B:` included, protects each
+image on the host while it is mounted, and unloads, leaving DOS's
+drives as they were. The disk chooser, hotkey and writable media are
+milestones M4 to M8, so it is not yet the tool the issue asks for:
 
 - [`docs/design.md`](docs/design.md): the design decision record. It
   covers the architectures compared, the one chosen and why, drive
@@ -27,20 +28,32 @@ milestones M3 to M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(2,160 bytes) as a read-only block device:
+(3,024 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\DISK1.IMG    put an image in A:
-    VFD MOUNT A: C:\IMAGES\DISK2.IMG    change it (another format is fine)
+    VFD MOUNT B: C:\IMAGES\DISK2.IMG    and another in B:
+    VFD MOUNT A: C:\IMAGES\DISK3.IMG    change A:'s (another format is fine)
     VFD EJECT A:                        empty the drive
-    VFD STATUS                          what is in the drive
+    VFD STATUS                          what is in each drive
+    VFD UNLOAD                          give the drives back to DOS
+    VFD MOUNT A: C:\IMAGES\DISK1.IMG --replace
+                                        take a real floppy drive's place
     VFD --help, VFD --version
 
     A: is C:\IMAGES\DISK1.IMG, 2880 sectors in 1 extents on C:, read-only
-    VFD installed, resident 2160 bytes
+    VFD installed, resident 3024 bytes
 
-On a machine with no floppy drive it becomes `A:` (or `B:`), taking the
-place of the drive MS-DOS keeps for the missing floppy. A letter DOS has
-no drive for also works. It refuses any other drive DOS uses. The image
+On a machine with no floppy drive it becomes `A:` and `B:`, taking the
+place of the drives MS-DOS keeps for the missing floppies; beside a
+single real `A:` it becomes `B:` (DOS's "drive B: is drive A:" alias).
+A letter DOS has no drive for, below `LASTDRIVE`, also works. A real
+floppy drive is taken only with `--replace`, and not while a file is
+open on it; a hard disk, `SUBST`, `JOIN` or network drive never.
+`UNLOAD` puts back everything VFD changed in DOS (the drive tables, the
+chain of drives, the number of drives, INT 2Fh) and frees its memory;
+it refuses, changing nothing, while a file is open on a VFD drive, while
+one is the current drive, or if another program has since hooked INT
+2Fh or changed DOS's drives. The image
 must be a standard floppy size (160K to 2.88M), with a boot-sector BPB
 that matches its size (or a DOS 1 disk with none), on a local FAT12 or
 FAT16 disk with 512-byte sectors (of any size).
@@ -52,8 +65,9 @@ about 6 KB), and `MOUNT` refuses without it. The image can't even be
 copied while it is mounted: `EJECT` it first. Tools that write the disk
 below DOS (CHKDSK /F, defragmenters, disk editors) must not be run while
 an image is mounted. It may be fragmented, in up to 64 pieces.
-Writes fail with "write protect". It serves one drive. It has no hotkey,
-chooser or unload yet: those are milestones M2 to M8.
+Writes fail with "write protect". `CHKDSK` (without `/F`) works on a
+VFD drive. It has no hotkey or chooser yet: those are milestones M4 to
+M8.
 
 Exit status: 0 done, 1 bad usage, 2 the operation failed. Every message
 goes to standard output.
@@ -101,7 +115,16 @@ same disk, it checks:
   nothing changes;
 - writes refused, with the drive still usable and still changeable
   afterwards;
-- with separate boots, `B:` and the new letter `D:`;
+- with separate boots, `B:` and the new letter `D:`, each with `E:`
+  (the last letter) as a second drive and `F:` refused;
+- `A:` and `B:` at once with no floppy drive; `B:` beside one real
+  floppy, and `A:` refused there but taken with `--replace`; both real
+  floppies of two refused, and `B:` taken with `--replace`; `CHKDSK` and
+  `MEM` on the virtual drives;
+- `UNLOAD`: DOS's drive tables byte-identical to before (`DOSDUMP`), no
+  buffer left holding a VFD drive's sectors (`BUFS`), the real floppy
+  reading its own disk again, `VFD` reinstalling afterwards; refused with
+  a file open, on the current drive, or with INT 2Fh hooked after VFD;
 - what an open file is protected from on the host, with and without
   SHARE (the facts design.md's D9 builds on);
 - the same disk booted in DOSBox-X as an **8086**, mounting, reading and
@@ -146,6 +169,10 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
 - `tests/fault.asm`: test helper that makes DOS misbehave (fakes SHARE,
   refuses an open, raises critical errors)
 - `tests/fatpoke.py`: test helper that damages a file's chain in a FAT
+- `tests/dosdump.asm`: test helper that writes DOS's drive tables
+  (list of lists, CDS, DPB chain, INT 2Fh) to a file
+- `tests/bufs.asm`: test helper that counts DOS's buffers holding a
+  drive's sectors
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan

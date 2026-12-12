@@ -11,8 +11,8 @@ cannot be meaningfully tested on it.
 | Environment | What it is | Used for | In CI |
 |---|---|---|---|
 | **GR-DOS, QEMU, no floppy** | GR-DOS installed on a hard disk image, booted with QEMU's floppy controller empty (`tests/grdos.sh`) | Virtual A:/B: on floppy-less hardware, the main path | Yes (M1 on) |
-| GR-DOS, QEMU, one floppy | Same, with one floppy drive attached | B: beside a physical A:; refusing A:; the single-drive alias | M3 |
-| GR-DOS, QEMU, two floppies | Same, with two | Refusing both; an explicit replace option | M3 |
+| GR-DOS, QEMU, one floppy | Same, with one floppy drive attached | B: beside a physical A:; refusing A:; the single-drive alias | Yes (M3 on) |
+| GR-DOS, QEMU, two floppies | Same, with two | Refusing both; an explicit replace option | Yes (M3 on) |
 | **GR-DOS on DOSBox-X's emulated 8086** (the same hard disk booted with `boot c:`, `cputype=8086`, ended by `-time-limit`) | Real DOS on an 8086-only CPU | Proves no 186+ instruction slips in. NASM's `cpu 8086` also enforces this when assembling. Its BIOS reports a floppy drive, so D: is used | Yes (M2 on) |
 | GR-DOS, QEMU, a second hard disk | D: as a FAT12 disk, or as a FAT16 disk above 32 MB | The host filesystems VFD supports | Yes (M2 on) |
 | MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | By hand, "as feasible" |
@@ -124,18 +124,41 @@ Left for later, by hand: the VFDTRACE procedure on a Sierra installer,
 when licensed media is available (Silpheed's was done in M1: DOS access
 only, no hook needed); MS-DOS 3.30 and 5.00.
 
-### M3: A:/B: assignment
+### M3: A:/B: assignment (in CI now)
 
-- No floppy: A: and B: phantom; mount both.
-- One floppy: B: (alias) replaced; A: refused unless told to replace;
-  the real A: still reads its own disk.
-- Two floppies: both refused.
-- A new letter below LASTDRIVE; at LASTDRIVE (refused).
-- Unload restores the CDS, the DPB chain and NUMIO exactly. Compare the
-  list of lists, CDS and DPB chain dumps before and after (a test helper
-  that writes them to a file).
-- No change to any other drive's CDS or DPB (the same dumps).
-- MEM, CHKDSK and DIR on the virtual drive.
+`tests/grdos.sh`, besides M2's:
+
+- **No floppy**: A: and B:, both phantoms, mounted at once; STATUS,
+  DIR, COPY from each; `CHKDSK A:` (1,457,664 bytes, no errors); `MEM`;
+  a third drive refused ("two drives at most").
+- **One floppy** (QEMU drive A: only): B:, the single-drive alias,
+  replaced; the real A: still reads its own disk; A: refused, then
+  taken with `--replace`; refused with `--replace` while a file is open
+  on it.
+- **Two floppies**: A: and B: both refused; `--replace` takes B:, and
+  after UNLOAD B: reads its own disk.
+- **New letters**: D: (and B:), each with E:, GR-DOS's LASTDRIVE, as a
+  second drive; F: refused ("beyond LASTDRIVE").
+- **UNLOAD restores DOS exactly**: `tests/dosdump.asm` writes NUMIO,
+  LASTDRIVE, INT 2Fh, every CDS entry and every DPB in the chain;
+  before VFD and after UNLOAD they are byte-identical, in every boot
+  above (phantoms, real floppies replaced, letters added, so NUMIO
+  raised). While VFD is attached, only its own drives' CDS entries and
+  DPBs (and INT 2Fh) differ.
+- **No stale buffers**: with BUFFERS=99 and DIR A: just before UNLOAD,
+  `tests/bufs.asm` counts DOS's buffers tagged A: (the image's): some
+  before, none after; then the real A: reads its own disk.
+- **UNLOAD refused, changing nothing**: a file open on a VFD drive (HOLD),
+  a VFD drive current, INT 2Fh hooked after VFD (FAULT); VFD reinstalls
+  after an UNLOAD.
+
+The dumps leave out what DOS changes on its own as it works: a CDS
+path's bytes after its terminating zero, and a DPB's free-cluster hint
+and free count.
+
+Left for later, by hand: MS-DOS 3.30 and 5.00 (their DPB, CDS and SFT
+layouts, which VFD handles by version, are untested), and nanite's BIOS
+(M8).
 
 ### M4: swapping, geometry, cache and media change
 
