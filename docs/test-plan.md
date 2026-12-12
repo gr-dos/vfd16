@@ -92,8 +92,9 @@ users and developers, is in `tools/`.
   the resident PSP). Many mounts and ejects: no handles or SFT entries
   leak.
 - **Direct BIOS access**: the VFDTRACE procedure ("Direct BIOS access"
-  in design.md) on Silpheed's installer and a Sierra installer, as soon
-  as licensed media is available; the hybrid INT 13h decision recorded.
+  in design.md) on a Sierra installer, as soon as licensed media is
+  available; the hybrid INT 13h decision recorded. Done for Silpheed in
+  M1 (DOS access only; no hook needed).
 - Fragmentation: 1, 2, 64 and 65 extents (refused). The host FAT12
   (small CF partition) and FAT16, below and above 32 MB (32-bit host
   sectors and DOS 4 "huge" requests).
@@ -198,8 +199,10 @@ users and developers, is in `tools/`.
 
 - A Sierra multi-disk installer (licensed media, by hand) on nanite with
   virtual A: and hotkey swaps.
-- Silpheed's installer against disposable writable working copies;
-  writes persist across disk changes.
+- Silpheed's installer against disposable writable working copies:
+  `RESOURCE.CFG` written on disk 1, the disk 2 `PAUSE` answered with the
+  chooser, the installed files identical to a real-floppy install; and
+  the "3½ floppy" play mode traced with VFDTRACE.
 - Memory footprint (MEM) and read throughput recorded; an XT/V20 run
   where possible.
 - The VFDTRACE results from M2 confirmed on nanite.

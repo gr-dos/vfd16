@@ -461,11 +461,54 @@ INT 13h read of drive 0 fails, while INT 25h on A: is served by VFD.
 Whether any target program does this decides whether D1 needs the
 hybrid INT 13h hook, so it is settled early (M2), not at M8.
 
-**What is known.** No Silpheed media is available to this work. Notes
-on Silpheed's saved games say only that its default save file is
-"probably copied by the install batch files" (inferred, not verified).
-Batch files copying files would be DOS file access, which D1 serves.
-Nothing here is verified yet.
+**Silpheed: verified** (December 2026; the procedure below, by hand,
+not in CI). The media: Silpheed version 2.2 for MS-DOS (Sierra/Game
+Arts, 1989), two 720K 3½" disks (image SHA-256 `b99b0ea0…` and
+`1e12248b…`, not in this repository). Working copies only; the
+originals were byte-identical afterwards.
+
+- **How it installs.** `INSTALL.EXE` (Microsoft C 1987) asks for the
+  graphics adapter, sound, joystick and drive type, **writes
+  `RESOURCE.CFG` in the current directory, which is the floppy**, then
+  runs `INSTGAME.BAT` with the target drive, the source drive (the
+  current one) and the graphics choice. That batch uses `SPACE`,
+  `GODIR`, `EXISTS` (small `.COM` helpers on the disk) and `COPY`. It
+  asks for disk 2 with `ECHO` and `PAUSE`, in a loop that checks for
+  `GDEMO.EGA` with `EXISTS`. The default saves (`*.SAV`) are copied by
+  the batch file, which settles the earlier inference from the saved-game
+  notes.
+- **Static check.** No program or driver on either disk contains an INT
+  13h, 25h, 26h or 40h instruction (`INSTALL.EXE`, `SIERRA.EXE`,
+  `S.EXE`, the three `.COM` helpers, the seven sound drivers). A few
+  `CD 13` bytes occur only in graphics data files.
+- **Trace with a real (emulated) floppy**, VFDTRACE on, full hard-disk
+  install with a swap to disk 2 through QEMU's monitor: INT 13h for the
+  floppy **548 reads and 4 writes, all from IO.SYS; 0 direct**; INT 25h
+  0, INT 26h 0; INT 21h file calls on A: 141. The writes changed two
+  sectors of disk 1: its root directory sector and `RESOURCE.CFG`'s data
+  sector (the file is opened for writing, AX=3D01h, and rewritten in
+  place). Disk 2 was not written.
+- **The game** (`SIERRA` from `C:\SIERRA\SILPHEED`, disk 2 left in A:)
+  up to and through its copy protection: **no floppy access of any
+  kind**. Its protection is a manual lookup ("type in the name of the
+  enemy shown below"), not a key disk; a wrong answer exits to DOS.
+- **The same install on VFD's virtual A:, no floppy hardware**: the same
+  sequence of DOS calls, and no INT 13h at all. Disk 1's 38 files
+  reached C: byte-identical, the image was unchanged and the host passed
+  `fsck.fat`. Two things stopped it, both expected and both already
+  planned: writing `RESOURCE.CFG` got "Write protect error writing drive
+  A" (several Fails, then `INSTALL` went on without saving, so a
+  configuration other than the disk's would be lost), and the batch's
+  "insert Disk 2" `PAUSE` cannot be answered by a VFD MOUNT at the
+  prompt, only by the chooser (M5).
+
+**Conclusion for Silpheed: D1 is sufficient; no hybrid INT 13h hook.**
+It needs **writable media** (M7) for one in-place file write on disk 1,
+and the **chooser** (M5) to change disks inside a `PAUSE`. Not traced:
+the "3½ floppy" play mode, in which `SIERRA.EXE` asks for disks itself,
+and play past the copy protection (saves go to the current directory,
+on C: after a hard-disk install). The static check covers both; M8
+repeats the trace for them.
 
 **The tool**: `tools/vfdtrace.asm`, VFDTRACE.COM. It stays resident,
 counts and logs, and passes every call on unchanged:
@@ -552,7 +595,7 @@ milestone that settles it:
 | How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps. | M7 |
 | Lifetime protection depends on SHARE: its memory cost, and whether it is present on nanite's DOS. Without it, MOUNT is refused (D9). | M2 |
 | Host coherence for writes: each row of the table under "Host coherence" not yet verified. **Release blocker for `--rw`.** | M7 |
-| Installers that use INT 13h directly on A: (copy protection, Silpheed?) would need the hybrid INT 13h hook. | **M2**: VFDTRACE procedure, as soon as media is available |
+| Installers that use INT 13h directly on A: would need the hybrid INT 13h hook. **Silpheed does not** (verified, "Direct BIOS access"). | M2: the same procedure for the Sierra installer |
 | Nanite's BIOS and DOS: is A: a phantom by the rule above (equipment word, IO.SYS unit)? | M3, on hardware |
 | Q1: why GR-DOS marks the floppy-less A: in use when MS-DOS 4.00's source intends to blank it. VFD handles both; matters only for documentation. | M3 |
 | The 64-extent cap per image, against real fragmentation on CF. | M2: measure; the error says to copy the image |
