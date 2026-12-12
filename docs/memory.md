@@ -2,8 +2,8 @@
 
 ## VFD.COM, measured (M3)
 
-`VFD.COM` stays resident in **3,024 bytes** of conventional memory,
-serving up to two drives. GR-DOS's `MEM /PROGRAM` shows `VFD  000BD0
+`VFD.COM` stays resident in **3,040 bytes** of conventional memory,
+serving up to two drives. GR-DOS's `MEM /PROGRAM` shows `VFD  000BE0
 Program`, and the CI test checks that line against the size VFD
 reports. It allocates no EMS, XMS or upper memory, frees its
 environment and closes its standard handles before going resident. It
@@ -19,10 +19,10 @@ keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 | Per drive: BPB, host DPB pointer, image handle, flags | 88 |
 | Per drive: what attaching replaced, for UNLOAD: CDS entry, old DPB, chain link, NUMIO, order | 200 |
 | Per drive: its DPB | 80 |
-| Code: INT 2Fh, strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 773 |
+| Code: INT 2Fh, strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 782 |
 | Driver stack | 512 |
-| Jump to the transient part, alignment, rounding to a paragraph | 11 |
-| **Total** | **3,024** |
+| Jump to the transient part, alignment, rounding to a paragraph | 18 |
+| **Total** | **3,040** |
 
 M1's prototype took 2,112 bytes and M2's one-drive VFD 2,160; M3 adds
 the second drive (696 bytes a drive) and the generic IOCTL CHKDSK

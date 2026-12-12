@@ -151,6 +151,20 @@ only, no hook needed); MS-DOS 3.30 and 5.00.
 - **UNLOAD refused, changing nothing**: a file open on a VFD drive (HOLD),
   a VFD drive current, INT 2Fh hooked after VFD (FAULT); VFD reinstalls
   after an UNLOAD.
+- **Cleanup failures** (FAULT, loaded before VFD): a close that fails
+  during UNLOAD or EJECT leaves that image in its drive, VFD installed
+  and the dumps unchanged; a critical error ignored while closing, and
+  a memory free DOS fails, are reported (status 2) after an UNLOAD that
+  put DOS's tables back.
+- **One floppy, a file open through B:** (the alias; HOLD, with the
+  BIOS byte 0:504h set so IO.SYS does not ask for B:'s diskette): VFD
+  refuses B:, is not installed, and B: still lists the real disk.
+- **Images on VFD drives**: B: from `A:\INNER.IMG`, from
+  `E:\INNER.IMG` with `SUBST E: A:\`, and A: changed to a file on B:,
+  all refused; both drives still read.
+- **BPB geometry**: 360K images with 0 sectors a track, 0 heads, 256
+  heads, 265 sectors a track, 7 sectors a track, and 18 sectors a track
+  on 1 head, refused.
 
 The dumps leave out what DOS changes on its own as it works: a CDS
 path's bytes after its terminating zero, and a DPB's free-cluster hint

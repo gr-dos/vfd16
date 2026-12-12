@@ -28,7 +28,7 @@ milestones M4 to M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(3,024 bytes) as a read-only block device with two units:
+(3,040 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\DISK1.IMG    put an image in A:
     VFD MOUNT B: C:\IMAGES\DISK2.IMG    and another in B:
@@ -41,19 +41,22 @@ milestones M4 to M8, so it is not yet the tool the issue asks for:
     VFD --help, VFD --version
 
     A: is C:\IMAGES\DISK1.IMG, 2880 sectors in 1 extents on C:, read-only
-    VFD installed, resident 3024 bytes
+    VFD installed, resident 3040 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
 single real `A:` it becomes `B:` (DOS's "drive B: is drive A:" alias).
 A letter DOS has no drive for, below `LASTDRIVE`, also works. A real
-floppy drive is taken only with `--replace`, and not while a file is
-open on it; a hard disk, `SUBST`, `JOIN` or network drive never.
+floppy drive is taken only with `--replace`; no drive is taken while a
+file is open on it (the "B: is A:" alias included); a hard disk, `SUBST`, `JOIN` or network drive never.
 `UNLOAD` puts back everything VFD changed in DOS (the drive tables, the
 chain of drives, the number of drives, INT 2Fh) and frees its memory;
 it refuses, changing nothing, while a file is open on a VFD drive, while
 one is the current drive, or if another program has since hooked INT
-2Fh or changed DOS's drives. The image
+2Fh or changed DOS's drives. If DOS will not close an image, that
+image stays in its drive and VFD stays installed, to try again; a
+failure DOS reports once the drives are back is reported too. The image
+may not be on a VFD drive itself (nor on a `SUBST` of one). The image
 must be a standard floppy size (160K to 2.88M), with a boot-sector BPB
 that matches its size (or a DOS 1 disk with none), on a local FAT12 or
 FAT16 disk with 512-byte sectors (of any size).
@@ -125,6 +128,10 @@ same disk, it checks:
   buffer left holding a VFD drive's sectors (`BUFS`), the real floppy
   reading its own disk again, `VFD` reinstalling afterwards; refused with
   a file open, on the current drive, or with INT 2Fh hooked after VFD;
+  failed closes and frees (`FAULT`) leaving VFD installed or reported;
+- an image on a VFD drive (directly or through `SUBST`) refused; the
+  single-drive alias `B:` refused with a file open through it; BPBs with
+  a geometry not the format's refused;
 - what an open file is protected from on the host, with and without
   SHARE (the facts design.md's D9 builds on);
 - the same disk booted in DOSBox-X as an **8086**, mounting, reading and

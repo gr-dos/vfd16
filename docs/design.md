@@ -171,8 +171,10 @@ VFD as a program; CHKDSK and DIR go through the DPB).
 - A letter with no CDS in use and no DPB is added (D: was *verified*).
   It must be below LASTDRIVE.
 - **A real floppy only with `--replace`** (M3): A: or B: on IO.SYS's
-  driver, IO.SYS's unit of the same number, the BIOS having it; refused
-  while a file is open on it (an SFT entry in use on its DPB, `FILES=`
+  driver, IO.SYS's unit of the same number, the BIOS having it. Any
+  drive replaced, phantom or real, is refused while a file is open on
+  it (a phantom B: beside one real A: is the real drive's alias, and a
+  file can be open through it; *verified*) (an SFT entry in use on its DPB, `FILES=`
   table walked from the list of lists). *Verified* with one and with two
   QEMU floppy drives: refused without the option, taken with it, and
   after UNLOAD the drive reads its own disk again.
@@ -181,21 +183,35 @@ VFD as a program; CHKDSK and DIR go through the DPB).
   when VFD is installed, kept in the resident part, since VFD's own DPB
   may be first later.
 
-**UNLOAD** (M3) is all or nothing. It checks first, for each drive in
+**UNLOAD** (M3) checks everything it can before it changes anything. It checks first, for each drive in
 the reverse of the order attached: its CDS entry and the chain link
 still point at VFD's DPB, NUMIO is what VFD left (replaying the
 attaches backwards), no file is open on it, and it is not the current
-drive; and INT 2Fh is still VFD's. Any of these refuses with nothing
+drive; and INT 2Fh is still VFD's, and its memory block (the MCB
+before its PSP) is intact and its own. Any of these refuses with nothing
 changed. Then INT 21h AH=0Dh, which on MS-DOS 4.00 flushes **and
 invalidates every buffer** (`MISC.ASM` $DISK_RESET, `BUF.ASM`
 FLUSHBUF), so DOS keeps no sector of a VFD drive under a letter that is
 about to be a real floppy again (a floppy with a change line that says
 "not changed" would otherwise be served the image's sectors). The
-drives are ejected and their images closed; then, latest attached
+drives are ejected and their images closed, one by one: **if DOS fails
+a close**, that image goes back in its drive, still open, and UNLOAD
+stops with VFD installed and DOS's tables untouched ("cannot close the
+image, so it stays in A:"); a drive ejected before it stays empty, so
+UNLOAD can simply be run again. EJECT does the same. Then, latest attached
 first, with interrupts off: the chain link (and a replaced DPB's next
 pointer, for DPBs added later), the CDS entry and NUMIO are put back,
 and a replaced DPB's `dpb_first_access` set to FFh so that DOS checks
-its media again; INT 2Fh is put back and the memory freed. *Verified*:
+its media again; INT 2Fh is put back and the memory freed. What can go
+wrong after DOS's drives are back can't be undone, so it is reported,
+with status 2, after "VFD unloaded": a critical error ignored while
+closing an image ("but a disk error was ignored closing an image"), and
+DOS refusing to free the memory ("but DOS did not free its memory: it
+is lost until DOS restarts"). A MOUNT that changes an image likewise
+reports an old image that will not close. *Verified* with
+`tests/fault.asm` failing a close, raising a critical error in one, and
+failing the free: VFD stays installed with its tables, or reports the
+failure, and the dumps match. *Verified*:
 `tests/dosdump.asm` dumps (NUMIO, LASTDRIVE, INT 2Fh, the CDS, the DPB
 chain) are byte-identical before VFD and after UNLOAD, for phantoms,
 real floppies and added letters; `tests/bufs.asm` finds DOS's buffers
@@ -236,7 +252,14 @@ At `VFD MOUNT`, running at the prompt where DOS calls are safe:
    the FAT and directory on disk are current.
 2. Open the image. Find its SFT entry (INT 2Fh AX=1220h, then 1216h).
    Refuse devices and network files. Take the host drive, its DPB, the
-   first cluster and the size from the SFT.
+   first cluster and the size from the SFT. Refuse an image on **any
+   VFD drive**, by the DPB's driver (VFD's device header), so under
+   any letter that reaches it (SUBST, JOIN) too: reading it would call
+   VFD's driver from inside itself (one request header, one stack, one
+   set of read variables), and ejecting or changing the outer drive
+   would pull the extents from under the inner one. *Verified*: B: from
+   `A:\INNER.IMG` and from `E:\INNER.IMG` (`SUBST E: A:\`), and a change
+   of A: to a file on B:, are refused, and both drives still read.
 3. Check the size against the standard formats (160K to 2.88M), then
    the BPB (D10), below.
 4. Follow the cluster chain in the host's FAT (FAT12 or FAT16, read
@@ -275,10 +298,16 @@ its author did not write, and a writable mount would write it that way.
 
 | Boot sector | Result |
 |---|---|
-| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or F8h to FFh, FAT sectors > 0, the system area smaller than the disk, at least one and at most 4,084 data clusters, so FAT12 as every floppy is, and FATs big enough for an entry for each of them and the two reserved entries, as in fdimg16) and whose total sectors equal the image's | Used, with hidden sectors cleared. |
-| The same, but inconsistent, or with a total that contradicts the size (fixtures: a 1.44M image whose BPB says 2400 sectors; a 360K image whose FATs are 1 sector, too small for its 355 clusters; a 2.88M image of 5,710 clusters, too many for FAT12, with FATs big enough to hold them) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
+| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or F8h to FFh, FAT sectors > 0, the system area smaller than the disk, at least one and at most 4,084 data clusters, so FAT12 as every floppy is, and FATs big enough for an entry for each of them and the two reserved entries, as in fdimg16), whose total sectors equal the image's, and whose sectors per track and heads (whole words) are that format's (9 and 2 for 360K, 18 and 2 for 1.44M, ...) | Used, with hidden sectors cleared. |
+| The same, but inconsistent, or with a total or geometry that contradicts the size (fixtures: a 1.44M image whose BPB says 2400 sectors; a 360K image whose FATs are 1 sector, too small for its 355 clusters; a 2.88M image of 5,710 clusters, too many for FAT12, with FATs big enough to hold them; 360K images with 0 sectors a track, 0 heads, 256 heads, 265 sectors a track, 7 sectors a track, and 18 sectors a track on 1 head) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
 | No BPB (bytes per sector not 512), and the image is 160K, 180K, 320K or 360K, and the first FAT sector starts with that format's media byte and FFh FFh: a **DOS 1 disk** (fixture: a 160K disk with the BPB zeroed) | Mounted with the format's standard BPB. |
 | No BPB, anything else (fixture: a 1.44M image whose bytes-per-sector field is damaged) | **Refused**: "no BPB in its boot sector, and not a DOS 1 disk". |
+
+The geometry matters to GET DEVICE PARAMETERS (generic IOCTL, which
+CHKDSK asks for): the cylinders are the image's sectors divided by
+sectors per track times heads. The driver also fails that call
+(general failure) rather than divide by zero or overflow, should a
+slot ever hold a geometry MOUNT did not check.
 
 A damaged bytes-per-sector field cannot be told from a missing BPB, so
 such a disk is checked as a possible DOS 1 disk and refused unless it
