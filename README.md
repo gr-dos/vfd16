@@ -68,7 +68,7 @@ Everything is built and tested on Linux with GNU make, as in
     make clean
 
 `make test` needs `nasm`, `qemu-system-i386`, `dosbox-x`, `mtools`,
-`dosfstools` (`mkfs.fat`, `fsck.fat`) and `curl` (`DOSBOX=none` skips
+`dosfstools` (`mkfs.fat`, `fsck.fat`), `python3` and `curl` (`DOSBOX=none` skips
 the 8086 boot). It downloads the GR-DOS 0.08
 release floppy once into `build/grdos`, checked by SHA-256. It installs
 GR-DOS on a hard disk image, then boots that disk with **no floppy
@@ -92,7 +92,13 @@ same disk, it checks:
   first 65536 sectors;
 - the image protected while mounted (delete, rename, truncate, writes,
   attribute changes, COPY), freed by `EJECT` or another `MOUNT`, no
-  handle leaked by 40 mounts, and `MOUNT` refused without SHARE;
+  handle leaked by 40 mounts, and `MOUNT` refused without SHARE, or
+  when SHARE's presence is faked;
+- images whose chain in the host's FAT is damaged (loops, wrong or early
+  ends, FAT copies that disagree), and BPBs whose FATs can't hold their
+  clusters, refused;
+- critical errors during `MOUNT`, even ones that can only be ignored:
+  nothing changes;
 - writes refused, with the drive still usable and still changeable
   afterwards;
 - with separate boots, `B:` and the new letter `D:`;
@@ -137,6 +143,9 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   INT 25h
 - `tests/rdsecs.asm`: test helper that reads a whole drive through INT
   25h into a file
+- `tests/fault.asm`: test helper that makes DOS misbehave (fakes SHARE,
+  refuses an open, raises critical errors)
+- `tests/fatpoke.py`: test helper that damages a file's chain in a FAT
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan

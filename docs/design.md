@@ -184,12 +184,25 @@ At `VFD MOUNT`, running at the prompt where DOS calls are safe:
    the BPB (D10), below.
 4. Follow the cluster chain in the host's FAT (FAT12 or FAT16, read
    through the host driver), merging contiguous clusters into extents of
-   (host sector, count). Refuse a broken chain, a chain shorter than the
-   size, or more than 64 extents (*verified*: images in 1, 2, 7 and 64
-   extents work, and every sector read through INT 25h in runs of 1 to
-   19 sectors matches the image; 65 extents is refused).
+   (host sector, count). Refuse more than 64 extents (*verified*:
+   images in 1, 2, 7 and 64 extents work, and every sector read through
+   INT 25h in runs of 1 to 19 sectors matches the image; 65 extents is
+   refused). **The whole chain is validated**, because DOS and VFD
+   would follow a damaged chain the same way and step 5 could not tell:
+   every entry is classified before any range check (free 0, reserved 1
+   and FFF0h to FFF6h, bad FFF7h, end FFF8h to FFFFh; FAT12's values
+   widened to these), every cluster must be a data cluster of the
+   volume and appear only once, the chain must end exactly after the
+   clusters the size needs, and every copy of the FAT must give the
+   same entry for each cluster in it (*verified* on FAT12 and FAT16
+   hosts: an end replaced by free, reserved, bad, the first cluster or
+   a spare cluster; a loop in the middle; an early end; and a second
+   FAT that differs are each refused). M7 writes through these extents,
+   so this holds from M2.
 5. **Verify**: read the whole image through DOS and through the
-   extents, and compare. Mount nothing if they differ.
+   extents, and compare. Mount nothing if they differ. Mount nothing,
+   either, if a critical error happened anywhere in MOUNT, even one
+   that had to be ignored (below).
 6. Keep the image open for the life of the mount (D9, below). From M7,
    for writable mounts, flush and invalidate DOS's buffers (INT 21h
    AH=0Dh) after the verify (D11, S5).
@@ -205,8 +218,8 @@ its author did not write, and a writable mount would write it that way.
 
 | Boot sector | Result |
 |---|---|
-| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or above, FAT sectors > 0, the system area smaller than the disk) and whose total sectors equal the image's | Used, with hidden sectors cleared. |
-| The same, but inconsistent, or with a total that contradicts the size (fixture: a 1.44M image whose BPB says 2400 sectors) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
+| A BPB (bytes per sector = 512) that is self-consistent (sectors per cluster a power of two, reserved sectors > 0, one or two FATs, root entries a multiple of 16, a media byte F0h or F8h to FFh, FAT sectors > 0, the system area smaller than the disk, at least one and at most 4,084 data clusters, so FAT12 as every floppy is, and FATs big enough for an entry for each of them and the two reserved entries, as in fdimg16) and whose total sectors equal the image's | Used, with hidden sectors cleared. |
+| The same, but inconsistent, or with a total that contradicts the size (fixtures: a 1.44M image whose BPB says 2400 sectors; a 360K image whose FATs are 1 sector, too small for its 355 clusters; a 2.88M image of 5,710 clusters, too many for FAT12, with FATs big enough to hold them) | **Refused**: "its boot sector's BPB is damaged or does not match its size". |
 | No BPB (bytes per sector not 512), and the image is 160K, 180K, 320K or 360K, and the first FAT sector starts with that format's media byte and FFh FFh: a **DOS 1 disk** (fixture: a 160K disk with the BPB zeroed) | Mounted with the format's standard BPB. |
 | No BPB, anything else (fixture: a 1.44M image whose bytes-per-sector field is damaged) | **Refused**: "no BPB in its boot sector, and not a DOS 1 disk". |
 
@@ -277,21 +290,38 @@ holder's handle stayed open. So:
    handle never belongs to a process that exits. While it does this,
    Ctrl-C is ignored and critical errors are failed (or ignored, where
    DOS does not allow failing), so DOS never aborts the process while
-   the resident PSP is the current one. One handle per drive, from the
+   the resident PSP is the current one. Every critical error is
+   recorded, because an ignored one can leave DOS reporting success
+   with wrong data: MOUNT then refuses before it changes anything (the
+   image in the drive stays, still held; the new image's handles are
+   closed), and EJECT refuses if writing DOS's buffers had one. One that
+   happens only while closing the old image, after the change, is
+   reported with status 2 (*verified* with `tests/fault.asm` raising a
+   critical error that can only be ignored, and one that can be failed,
+   in MOUNT's reads). One handle per drive, from the
    resident PSP's 20-entry table, and one SFT entry each (`FILES=`).
    40 MOUNTs in a row leak nothing.
 2. Mode: read-only mounts **deny write**. Writable mounts (M7) will open
    read/write and **deny all** (3D12h; see "Writable media").
-3. **SHARE is required, and probed rather than trusted.** With its
-   handle open, MOUNT opens the image again **denying all** (3D10h, a
+3. **SHARE is required, and checked two ways.** SHARE must answer its
+   installation check (INT 2Fh AX=1000h, AL=FFh). Then, with its handle
+   open, MOUNT opens the image again **denying all** (3D10h, a
    read-only open), with its own INT 24h handler answering Fail. That
-   open must fail with a sharing violation (error 5 or 20h after the
-   Fail). If it succeeds, sharing is not enforced: MOUNT closes both and
-   **refuses**, saying to load SHARE. Any other error refuses too. A
-   read-only open is used, not a write open, so that a read-only
-   attribute on the image can't be mistaken for sharing. The probe also
-   covers a DOS with sharing built in, or a SHARE whose installation
-   check (INT 2Fh AX=1000h) can't be trusted, and it writes nothing.
+   open must be refused, and the refusal must be a **sharing violation**
+   by DOS's extended error (INT 21h AH=59h, 20h); a plain "access
+   denied" (5) could come from anything. Just before it, MOUNT makes a
+   call that fails with a known extended error (closing handle FFFFh,
+   6), so a refusal that DOS did not make (a program hooking INT 21h)
+   cannot inherit an old 20h. If the open succeeds, or SHARE is not
+   installed, MOUNT closes everything and **refuses**, saying to load
+   SHARE; any other refusal refuses too ("cannot check that file
+   sharing is enforced"). A read-only open is used, not a write open,
+   so that a read-only attribute on the image can't be mistaken for
+   sharing, and nothing is written. (A DOS with sharing built in and no
+   SHARE to answer AX=1000h is refused: fail closed. *Verified* with
+   `tests/fault.asm` faking each half: an installation check answered
+   without SHARE, and an open refused with 5 without DOS, with SHARE
+   loaded and without.)
 4. The extents are checked again at each insertion (D4, M4), as a
    second line of defense.
 5. EJECT closes the handle (from the resident PSP), and so will unload

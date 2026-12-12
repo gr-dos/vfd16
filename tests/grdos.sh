@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -46,11 +46,11 @@ DOSBOX=${DOSBOX:-dosbox-x}
 if [ "$DOSBOX" != none ]; then
     command -v "$DOSBOX" >/dev/null || { echo "$DOSBOX not found (DOSBOX=none skips it)" >&2; exit 2; }
 fi
-for t in "$QEMU" curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.fat fsck.fat; do
+for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.fat fsck.fat; do
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/vfdtrace.com"; do
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -286,6 +286,18 @@ poke b_MEDIA.img 21 '\340'        # media byte E0h
 poke b_FAT0.img 22 '\000\000'      # FATs of no sectors
 poke b_SYSBIG.img 22 '\000\002'    # FATs bigger than the disk
 poke b_TOTAL.img 19 '\240\005'     # 1440 sectors, on a 720-sector disk
+# more, after the others (steps 52 on): a 360K disk whose FATs are of
+# 1 sector, too few for its 355 clusters; one with media byte F5h; and
+# a 2.88M disk of 1 sector a cluster and FATs of 17 sectors, room for
+# its 5710 clusters, but too many for FAT12
+bpbmore="FAT1 MEDF5 FAT16"
+cp bpbbase.img b_FAT1.img
+poke b_FAT1.img 22 '\001\000'
+cp bpbbase.img b_MEDF5.img
+poke b_MEDF5.img 21 '\365'
+mformat -C -f 2880 -v BPBBIG -i b_FAT16.img :: || exit 2
+poke b_FAT16.img 13 '\001'
+poke b_FAT16.img 22 '\021\000'
 # no BPB: a 720K disk, and a 360K disk whose FAT does not start FDh FFh FFh
 mformat -C -f 720 -v NOBPB -i n_720.img :: || exit 2
 poke n_720.img 11 '\000\000'
@@ -293,7 +305,7 @@ cp bpbbase.img n_360.img
 poke n_360.img 11 '\000\000'
 poke n_360.img 512 '\371'
 : > zero.img
-for c in $bpbcases; do
+for c in $bpbcases $bpbmore; do
     mcopy -i "$hdp" "b_$c.img" "::IMAGES/B_$c.IMG" || exit 2
 done
 mcopy -i "$hdp" n_720.img ::IMAGES/N_720.IMG &&
@@ -412,13 +424,18 @@ call rc 49
 vfd status >c:\o50.txt
 dir a: >c:\o51.txt
 EOS
+n=52
+for c in $bpbmore; do
+    printf 'vfd mount a: c:\\images\\b_%s.img >c:\\o%s.txt\ncall rc %s\n' $c $n $n
+    n=$((n + 1))
+done >> steps.txt
 rc_bat | crlf > rc.bat
 crlf < steps.txt > steps.bat
 printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall steps.bat\r\noff\r\n' > autoexec.bat
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -530,6 +547,12 @@ rc 49 2
 says 49 "cannot open"
 says 50 "A: is C:\\IMAGES\\PRE160.IMG"
 says 51 "TWO      DAT"
+n=52
+for c in $bpbmore; do
+    rc $n 2
+    says $n "BPB is damaged or does not match its size"
+    n=$((n + 1))
+done
 # a change after the refused write: DOS kept no dirty buffer for A:,
 # which would make it refuse the change ("invalid disk change")
 rc 28 0
@@ -656,6 +679,27 @@ for v in noshare share; do
         echo 'vfd mount a: c:\images\disk1.img >c:\o20.txt'
         echo 'call rc 20'
         echo 'vfd >c:\o21.txt'
+        # (F1) only a sharing violation shows that sharing is enforced,
+        # and only with SHARE installed (FAULT fakes the rest)
+        if [ $v = noshare ]; then
+            echo 'fault 3 >nul'
+            echo 'vfd mount a: c:\images\disk1.img >c:\o22.txt'
+            echo 'call rc 22'
+            echo 'fault 1 >nul'
+            echo 'vfd mount a: c:\images\disk1.img >c:\o23.txt'
+            echo 'call rc 23'
+            echo 'fault 2 >nul'
+            echo 'vfd mount a: c:\images\disk1.img >c:\o24.txt'
+            echo 'call rc 24'
+            echo 'fault 0 >nul'
+            echo 'vfd >c:\o25.txt'
+        else
+            echo 'fault 2 >nul'
+            echo 'vfd mount a: c:\images\disk2.img >c:\o22.txt'
+            echo 'call rc 22'
+            echo 'fault 0 >nul'
+            echo 'vfd >c:\o23.txt'
+        fi
     } > $v/steps.txt
     cp before.img $v.base.img
     i=1
@@ -697,6 +741,16 @@ for v in noshare share; do
         rc 20 2
         says 20 "file sharing is not enforced: load SHARE first"
         says 21 "VFD is not installed"
+        # "SHARE" installed, and an open refused, but not by SHARE
+        rc 22 2
+        says 22 "cannot check that file sharing is enforced"
+        # "SHARE" installed, but the second open is not refused
+        rc 23 2
+        says 23 "file sharing is not enforced: load SHARE first"
+        # an open refused, but no SHARE installed
+        rc 24 2
+        says 24 "file sharing is not enforced: load SHARE first"
+        says 25 "VFD is not installed"
     else
         # (SHARE says nothing when it loads; the refusals show it did)
         n=11
@@ -712,6 +766,11 @@ for v in noshare share; do
         check "SHARE: H5.IMG is not made read-only" sh -c "! mattrib -i 'hd.img@@$HD_OFFSET' ::IMAGES/H5.IMG | grep -q '^ *A* *R'"
         check "SHARE: no H2X.IMG" sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::IMAGES/H2X.IMG 2>/dev/null"
         rc 20 0
+        # with SHARE, an open refused for another reason still counts
+        # for nothing, and the image in the drive stays
+        rc 22 2
+        says 22 "cannot check that file sharing is enforced"
+        says 23 "A: is C:\\IMAGES\\DISK1.IMG"
     fi
     cd ..
 done
@@ -787,6 +846,71 @@ check "protect: DISK1.IMG is not read-only" \
     sh -c "! mattrib -i 'hd.img@@$HD_OFFSET' ::IMAGES/DISK1.IMG | grep -q '^ *A* *R'"
 dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "protect: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+cd ..
+
+# ------------------------------------------------------------------
+# Critical errors (F4): FAULT makes VFD's 4096-byte reads of the image
+# raise a critical error first, one that may only be ignored (4) or
+# one that may be failed (8), and then go ahead as if nothing were
+# wrong.  A MOUNT that saw one changes nothing: not installed, the
+# image not left open; or, installed, the image in the drive stays,
+# still protected, and the refused one is free.
+
+mkdir -p crit
+cat > crit/steps.txt <<'EOS'
+fault 4 >nul
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+vfd >c:\o2.txt
+hostop R c:\images\disk1.img c:\images\d1x.img >c:\o3.txt
+hostop R c:\images\d1x.img c:\images\disk1.img >c:\o4.txt
+fault 0 >nul
+vfd mount a: c:\images\disk1.img >c:\o5.txt
+call rc 5
+fault 4 >nul
+vfd mount a: c:\images\disk2.img >c:\o6.txt
+call rc 6
+vfd >c:\o7.txt
+hostop D c:\images\disk1.img >c:\o8.txt
+hostop R c:\images\disk2.img c:\images\d2x.img >c:\o9.txt
+hostop R c:\images\d2x.img c:\images\disk2.img >c:\o10.txt
+dir a: >c:\o11.txt
+fault 8 >nul
+vfd mount a: c:\images\disk2.img >c:\o12.txt
+call rc 12
+vfd >c:\o13.txt
+fault 0 >nul
+vfd mount a: c:\images\disk2.img >c:\o14.txt
+call rc 14
+vfd eject a: >c:\o15.txt
+call rc 15
+EOS
+bootc crit
+cd crit || exit 2
+rc 1 2
+says 1 "a disk error was ignored; nothing was changed"
+says 2 "VFD is not installed"
+says 3 "ok"
+says 4 "ok"
+rc 5 0
+rc 6 2
+says 6 "a disk error was ignored; nothing was changed"
+says 7 "A: is C:\\IMAGES\\DISK1.IMG"
+says 8 "error"
+says 9 "ok"
+says 10 "ok"
+says 11 "ONE      DAT"
+rc 12 2
+says 12 "cannot read"
+says 13 "A: is C:\\IMAGES\\DISK1.IMG"
+rc 14 0
+says 14 "A: is C:\\IMAGES\\DISK2.IMG"
+rc 15 0
+for f in DISK1 DISK2; do
+    rm -f got.img
+    mcopy -n -i "hd.img@@$HD_OFFSET" "::IMAGES/$f.IMG" got.img
+    check "crit: $f.IMG is unchanged" cmp -s got.img ../$(echo $f | tr 'A-Z' 'a-z').img
+done
 cd ..
 
 # ------------------------------------------------------------------
@@ -942,6 +1066,63 @@ dd if=hd2.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "big host passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 rm -f part.img
 cd ..
+
+# ------------------------------------------------------------------
+# Damaged chains in the host's FAT (F2), on a FAT12 and a FAT16 second
+# disk: a 360K image, each copy with its chain damaged (tests/fatpoke.py)
+# in a way DOS reading the file would not notice, or would follow just
+# as VFD does.  Every one is refused, and the good one stays in the
+# drive.  (These disks are damaged: no fsck.)
+
+damages="free one rsvd bad loop cycle short long copy"
+for fb in 12:16 16:$HD_CYLINDERS; do
+    bits=${fb%%:*} cyls=${fb#*:}
+    bd=chain$bits
+    mkdir -p $bd
+    mkdisk $bd/hd2.img "$cyls" "$bits" CHAIN || exit 2
+    d2p="$bd/hd2.img@@$HD_OFFSET"
+    mmd -i "$d2p" ::IMAGES || exit 2
+    mcopy -i "$d2p" ext.img ::IMAGES/C_OK.IMG || exit 2
+    # every file first: mtools refuses a damaged FAT
+    firsts=
+    for d in $damages; do
+        u=$(echo $d | tr a-z A-Z)
+        mcopy -i "$d2p" ext.img "::IMAGES/C_$u.IMG" || exit 2
+        clus=$(mshowfat -i "$d2p" "::IMAGES/C_$u.IMG" | sed 's/^[^<]*<\([0-9]*\).*/\1/')
+        firsts="$firsts $d:$clus"
+    done
+    for x in $firsts; do
+        python3 "$top/tests/fatpoke.py" $bd/hd2.img $HD_OFFSET "${x#*:}" "${x%:*}" || exit 2
+    done
+    {
+        # (printf, not echo: dash's echo stops at the \c of \c_)
+        printf '%s\n' 'vfd mount a: d:\images\c_ok.img >c:\o1.txt' 'call rc 1'
+        n=2
+        for d in $damages; do
+            printf '%s\n' "vfd mount a: d:\\images\\c_$d.img >c:\\o$n.txt" "call rc $n"
+            n=$((n + 1))
+        done
+        printf '%s\n' "vfd >c:\\o$n.txt" "rdsecs a: 720 c:\\out\\ok.bin >c:\\o$((n + 1)).txt"
+    } > $bd/steps.txt
+    d2boot $bd "$cyls"
+    cd $bd || exit 2
+    rc 1 0
+    says 1 "A: is D:\\IMAGES\\C_OK.IMG"
+    n=2
+    for d in $damages; do
+        rc $n 2
+        if [ $d = copy ]; then
+            says $n "the copies of the FAT disagree on the disk holding"
+        else
+            says $n "its clusters in the FAT do not match its size"
+        fi
+        n=$((n + 1))
+    done
+    says $n "A: is D:\\IMAGES\\C_OK.IMG"
+    says $((n + 1)) "read 720"
+    check "FAT$bits chains: every sector of C_OK.IMG" cmp -s OUT/OK.BIN ../ext.img
+    cd ..
+done
 
 # ------------------------------------------------------------------
 # An 8086: the same GR-DOS disk booted in DOSBox-X with cputype=8086,

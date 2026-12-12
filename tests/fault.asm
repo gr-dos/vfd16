@@ -1,0 +1,173 @@
+; fault.asm - FAULT.COM: make DOS misbehave, for VFD's tests
+;
+; A test helper, never part of VFD.  "FAULT n" sets the faults below,
+; the sum of those wanted (0: none), and prints "fault n".  The first
+; run stays resident, hooking INT 21h and INT 2Fh; later runs change
+; the resident copy's faults (found through INT 2Fh AX=D700h).
+;
+;   1  SHARE's installation check (INT 2Fh AX=1000h) answers "installed"
+;   2  an open for reading, denying all (INT 21h AX=3D10h), is refused
+;      with "access denied" (5) without DOS seeing it, so DOS's extended
+;      error is not a sharing violation
+;   4  a read of 4096 bytes (INT 21h AH=3Fh, CX=4096), as VFD's MOUNT
+;      makes, first raises a critical error (read fault) that may only
+;      be ignored, then is done as usual, so its data look good
+;   8  the same, but the critical error may be failed: if it is, the
+;      read fails with error 53h
+;
+; Build: nasm -f bin -o fault.com fault.asm
+
+        cpu 8086
+        org 100h
+
+        jmp main
+
+old21:  dd 0
+old2f:  dd 0
+mode:   db 0
+devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
+        db 1, 'FAULT  '
+
+int2f:  cmp ax, 0D700h
+        jne .share
+        mov al, 0FFh
+        mov bx, 'FA'
+        push cs
+        pop es
+        iret
+.share: cmp ax, 1000h
+        jne .chain
+        test byte [cs:mode], 1
+        jz .chain
+        mov al, 0FFh
+        iret
+.chain: jmp far [cs:old2f]
+
+int21:  cmp ax, 3D10h
+        jne .read
+        test byte [cs:mode], 2
+        jz .chain
+        mov ax, 5
+        jmp .cf
+.read:  cmp ah, 3Fh
+        jne .chain
+        cmp cx, 4096
+        jne .chain
+        test byte [cs:mode], 0Ch
+        jz .chain
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        mov ah, 26h                     ; read, data area, ignore allowed
+        test byte [cs:mode], 8
+        jz .ah
+        or ah, 08h                      ; fail allowed
+.ah:    mov al, 2                       ; drive C:
+        mov di, 0Bh                     ; read fault
+        mov bp, cs
+        mov si, devh
+        int 24h
+        cmp al, 3
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        jne .chain
+        mov ax, 53h                     ; failed through INT 24h
+.cf:    push bp
+        mov bp, sp
+        or byte [bp + 6], 1             ; CF in the caller's flags
+        pop bp
+        iret
+.chain: jmp far [cs:old21]
+
+resident_end:
+
+main:   mov si, 81h                     ; n
+        xor bl, bl
+.sk:    lodsb
+        cmp al, ' '
+        je .sk
+.dig:   sub al, '0'
+        cmp al, 9
+        ja .got
+        mov cl, al
+        mov al, 10
+        mul bl
+        add al, cl
+        mov bl, al
+        lodsb
+        jmp .dig
+.got:   mov al, bl
+        call putnum
+        mov ax, 0D700h
+        xor bx, bx
+        int 2Fh
+        cmp al, 0FFh
+        jne .inst
+        cmp bx, 'FA'
+        jne .inst
+        mov al, [num]
+        mov [es:mode], al
+        mov ax, 4C00h
+        int 21h
+.inst:  mov al, [num]
+        mov [mode], al
+        mov ax, 3521h
+        int 21h
+        mov [old21], bx
+        mov [old21 + 2], es
+        mov ax, 352Fh
+        int 21h
+        mov [old2f], bx
+        mov [old2f + 2], es
+        mov dx, int21
+        mov ax, 2521h
+        int 21h
+        mov dx, int2f
+        mov ax, 252Fh
+        int 21h
+        mov ax, 3100h
+        mov dx, (resident_end - $$ + 100h + 15) >> 4
+        int 21h
+
+; putnum: "fault AL" (0 to 99); keeps AL in num
+putnum: mov [num], al
+        mov dx, s_fault
+        mov ah, 9
+        int 21h
+        mov al, [num]
+        xor ah, ah
+        mov bl, 10
+        div bl
+        push ax
+        test al, al
+        jz .one
+        mov dl, al
+        add dl, '0'
+        mov ah, 2
+        int 21h
+.one:   pop ax
+        mov dl, ah
+        add dl, '0'
+        mov ah, 2
+        int 21h
+        mov dx, s_nl
+        mov ah, 9
+        int 21h
+        ret
+
+num:    db 0
+s_fault: db 'fault $'
+s_nl:   db 13, 10, '$'

@@ -85,8 +85,22 @@ users and developers, is in `tools/`.
   wrong size, zero length, a directory; a BPB with each consistency
   field out of range (sectors per cluster, reserved sectors, FATs, root
   entries none or not whole sectors, media byte, FAT sectors none or
-  more than the disk) or contradicting the size; no BPB on a 720K disk;
-  no BPB on a 360K disk whose FAT does not start with its media byte.
+  more than the disk) or contradicting the size; a media byte F5h; FATs
+  too small for the clusters; too many clusters for FAT12; no BPB on a
+  720K disk; no BPB on a 360K disk whose FAT does not start with its
+  media byte.
+- **Damaged host chains** (`tests/fatpoke.py`), on a FAT12 and a FAT16
+  second disk: the end of the image's chain replaced by free, reserved
+  (1, FFF0h), bad, its first cluster, or a spare cluster that then
+  ends; a loop in the middle; an early end; a second FAT that differs.
+  Each refused, the good image in the drive kept and read whole.
+- **Faults** (`tests/fault.asm`, resident, hooking INT 21h and INT 2Fh):
+  SHARE's installation check answered without SHARE, an open refused
+  with "access denied" without DOS seeing it, both, with and without
+  SHARE: never a mount. A critical error in MOUNT's reads that may only
+  be ignored, and one that may be failed: refused, with nothing
+  installed and the image not left open, or with the image in the drive
+  kept, still protected, and the refused one free.
 - **Lifetime protection** (D9), with VFD holding an image: delete, FCB
   delete, rename, truncate, open for writing, attribute change and
   COPY's open (HOSTOP O; COPY itself would stop at the critical error
