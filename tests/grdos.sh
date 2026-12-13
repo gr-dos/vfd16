@@ -1577,6 +1577,7 @@ vfd mount a: c:\cat2 >c:\o45.txt
 call rc 45
 fg keys k2 >c:\o46.txt
 fg wait w9 >c:\o47.txt
+vfd hotkey >c:\o49.txt
 vfd unload >c:\o48.txt
 call rc 48
 kbspy c0
@@ -1887,8 +1888,378 @@ rc 21 0
 rc 45 0
 says 45 "no hotkey"
 says 47 "key 8C"
+says 49 "hotkey Ctrl+Alt+F12"
+says 49 "vfd: no hotkey (the keyboard BIOS offers no safe way to take it)"
 says 47 "screen kept"
 rc 48 0
+cd ..
+
+# ------------------------------------------------------------------
+# The hotkey and the program's state (M6).  VFD HOTKEY says the hotkey
+# and makes it another (combinations refused: no Ctrl or Alt, an unknown
+# key, two keys, a modifier twice, no key); the old hotkey then reaches
+# the program; the new one opens the chooser, only with exactly its
+# modifiers down; a letter works.  Keys typed ahead before the hotkey
+# reach the program after the chooser, not the chooser; the lock and
+# Insert toggles pressed in the chooser are put back.  The chooser on
+# page 1, in 40 columns and in 50 rows: the screen, cursor and video
+# state kept.
+cp before.img hotkey.base.img
+hb="hotkey.base.img@@$HD_OFFSET"
+mmd -i "$hb" ::HK || exit 2
+for n in H1 H2 H3; do
+    mformat -C -f 160 -v $n -i hk.img :: && mcopy -i "$hb" hk.img ::HK/$n.IMG || exit 2
+done
+mkdir -p hotkey
+cat > hotkey/steps.txt <<'EOS'
+vfd hotkey >c:\o1.txt
+call rc 1
+vfd mount a: c:\hk >c:\o2.txt
+call rc 2
+vfd hotkey >c:\o3.txt
+call rc 3
+vfd hotkey f5 >c:\o4.txt
+call rc 4
+vfd hotkey ctrl+alt+del >c:\o5.txt
+call rc 5
+vfd hotkey ctrl+alt+f5+f6 >c:\o6.txt
+call rc 6
+vfd hotkey ctrl+ctrl+f5 >c:\o7.txt
+call rc 7
+vfd hotkey ctrl+ >c:\o8.txt
+call rc 8
+vfd hotkey ctrl++f5 >c:\o30.txt
+call rc 30
+vfd hotkey +f5 >c:\o31.txt
+call rc 31
+vfd hotkey ctrl+a+b >c:\o32.txt
+call rc 32
+vfd hotkey ctrl+f13 >c:\o33.txt
+call rc 33
+vfd hotkey ctrl+f0 >c:\o34.txt
+call rc 34
+vfd hotkey ctrl+aa >c:\o35.txt
+call rc 35
+vfd hotkey alt+shift+shift+f1 >c:\o36.txt
+call rc 36
+vfd hotkey ctrl+alt >c:\o37.txt
+call rc 37
+vfd hotkey shift+f5 >c:\o38.txt
+call rc 38
+vfd hotkey >c:\o39.txt
+vfd hotkey ctrl+f1 >>c:\o40.txt
+vfd hotkey ctrl+f2 >>c:\o40.txt
+vfd hotkey ctrl+f3 >>c:\o40.txt
+vfd hotkey ctrl+f4 >>c:\o40.txt
+vfd hotkey ctrl+f5 >>c:\o40.txt
+vfd hotkey ctrl+f6 >>c:\o40.txt
+vfd hotkey ctrl+f7 >>c:\o40.txt
+vfd hotkey ctrl+f8 >>c:\o40.txt
+vfd hotkey ctrl+f9 >>c:\o40.txt
+vfd hotkey ctrl+f10 >>c:\o40.txt
+vfd hotkey ctrl+f11 >>c:\o40.txt
+vfd hotkey ctrl+f12 >>c:\o40.txt
+vfd hotkey ctrl+a >>c:\o40.txt
+vfd hotkey ctrl+b >>c:\o40.txt
+vfd hotkey ctrl+c >>c:\o40.txt
+vfd hotkey ctrl+d >>c:\o40.txt
+vfd hotkey ctrl+e >>c:\o40.txt
+vfd hotkey ctrl+f >>c:\o40.txt
+vfd hotkey ctrl+g >>c:\o40.txt
+vfd hotkey ctrl+h >>c:\o40.txt
+vfd hotkey ctrl+i >>c:\o40.txt
+vfd hotkey ctrl+j >>c:\o40.txt
+vfd hotkey ctrl+k >>c:\o40.txt
+vfd hotkey ctrl+l >>c:\o40.txt
+vfd hotkey ctrl+m >>c:\o40.txt
+vfd hotkey ctrl+n >>c:\o40.txt
+vfd hotkey ctrl+o >>c:\o40.txt
+vfd hotkey ctrl+p >>c:\o40.txt
+vfd hotkey ctrl+q >>c:\o40.txt
+vfd hotkey ctrl+r >>c:\o40.txt
+vfd hotkey ctrl+s >>c:\o40.txt
+vfd hotkey ctrl+t >>c:\o40.txt
+vfd hotkey ctrl+u >>c:\o40.txt
+vfd hotkey ctrl+v >>c:\o40.txt
+vfd hotkey ctrl+w >>c:\o40.txt
+vfd hotkey ctrl+x >>c:\o40.txt
+vfd hotkey ctrl+y >>c:\o40.txt
+vfd hotkey ctrl+z >>c:\o40.txt
+vfd hotkey ctrl+0 >>c:\o40.txt
+vfd hotkey ctrl+1 >>c:\o40.txt
+vfd hotkey ctrl+2 >>c:\o40.txt
+vfd hotkey ctrl+3 >>c:\o40.txt
+vfd hotkey ctrl+4 >>c:\o40.txt
+vfd hotkey ctrl+5 >>c:\o40.txt
+vfd hotkey ctrl+6 >>c:\o40.txt
+vfd hotkey ctrl+7 >>c:\o40.txt
+vfd hotkey ctrl+8 >>c:\o40.txt
+vfd hotkey ctrl+9 >>c:\o40.txt
+vfd hotkey F5+ShIfT+cTrL >c:\o41.txt
+vfd hotkey ALT+CTRL+SHIFT+z >c:\o42.txt
+vfd hotkey a+Alt >c:\o43.txt
+vfd hotkey ctrl+shift+f5 >c:\o9.txt
+call rc 9
+vfd >c:\o10.txt
+fg wait w1 >c:\o11.txt
+fg wait w2 >c:\o12.txt
+fg wait w3 >c:\o13.txt
+vfd >c:\o14.txt
+vfd hotkey alt+v >c:\o15.txt
+call rc 15
+fg wait w4 >c:\o16.txt
+fg wait w6 >c:\o44.txt
+fg wait w7 >c:\o45.txt
+fg wait w8 >c:\o46.txt
+vfd hotkey ctrl+alt+f12 >nul
+fg ahead a1 >c:\o17.txt
+vfd >c:\o18.txt
+fg locks w5 >c:\o19.txt
+fg bda p1 p1 >c:\o20.txt
+fg bda m1 m1 >c:\o21.txt
+fg bda r1 r50 >c:\o22.txt
+vfd unload >c:\o23.txt
+call rc 23
+EOS
+cat > hotkey/keys.txt <<'EOS'
+# w1: the old hotkey goes to the program
+wait w1
+key ctrl-alt-f12
+# w2: the new one with a modifier more: to the program too
+wait w2
+key ctrl-alt-shift-f5
+# w3: the new one: Down, Enter
+wait w3
+key ctrl-shift-f5
+until VFD A:
+screen s3
+key down ret
+key x
+# w4: Alt+V
+wait w4
+key alt-v
+until VFD A:
+key esc
+gone VFD A:
+key x
+# w6: Alt+V, Alt let go before V, V repeating: V still taken, until
+# its release
+wait w6
+down alt v
+until VFD A:
+key esc
+gone VFD A:
+up alt
+down v
+down v
+up v
+key x
+# w7: V alone: the program's
+wait w7
+key v
+# w8: Alt+V pressed afresh: the chooser
+wait w8
+key alt-v
+until VFD A:
+key esc
+gone VFD A:
+key x
+# a1: a and Enter typed ahead, then the hotkey; Down, Esc in the chooser
+wait a1
+key a ret
+key ctrl-alt-f12
+until VFD A:
+key down esc
+gone VFD A:
+key x
+# w5: Caps, Num and Scroll Lock and Insert pressed in the chooser;
+# then, the program's again, each pressed, and keys they change
+wait w5
+key ctrl-alt-f12
+until VFD A:
+key caps_lock num_lock scroll_lock insert
+sleep 1
+key esc
+gone VFD A:
+key x
+key caps_lock a kp_8
+key num_lock kp_8
+key scroll_lock a
+key insert
+key caps_lock num_lock scroll_lock insert
+key a esc
+# p1: page 1 active
+wait p1
+at b9000
+key ctrl-alt-f12
+until VFD A:
+screen s5
+key esc
+gone VFD A:
+at b8000
+key x
+# m1: 40 columns
+wait m1
+key ctrl-alt-f12
+until VFD A:
+screen s6
+key esc
+gone VFD A:
+key x
+# r1: 50 rows
+wait r1
+key ctrl-alt-f12
+until VFD A:
+screen s7
+key esc
+gone VFD A:
+key x
+EOS
+BASE=hotkey.base.img KEYS=$work/hotkey/keys.txt bootc hotkey
+cd hotkey || exit 2
+rc 1 2
+says 1 "VFD is not installed"
+rc 2 0
+says 2 "A: chooses from 'C:\\HK': 3 images, Ctrl+Alt+F12"
+rc 3 0
+says 3 "hotkey Ctrl+Alt+F12"
+rc 4 1
+says 4 "a hotkey needs Ctrl or Alt, or it would take ordinary typing: 'F5'"
+for k in 5 6 7 8; do
+    rc $k 1
+    says $k "not a hotkey (Ctrl, Alt, Shift and one of F1-F12, A-Z, 0-9, joined by +):"
+done
+rc 9 0
+says 9 "hotkey Ctrl+Shift+F5"
+says 10 "A: chooses from 'C:\\HK': 3 images, Ctrl+Shift+F5"
+says 11 "key 8C"
+says 11 "screen kept"
+says 12 "screen kept"
+check "hotkey: the new one opens the chooser" grep -q '^S|.*\* H1       IMG    160K' s3
+says 13 "key 2D"
+says 13 "screen kept"
+says 14 "A: is C:\\HK\\H2.IMG"
+rc 15 0
+says 15 "hotkey Alt+V"
+says 16 "key 2D"
+says 16 "screen kept"
+says 17 "keys 1E 1C 2D"
+says 18 "A: is C:\\HK\\H2.IMG"
+says 19 "key 2D"
+says 19 "screen kept"
+says 19 "toggles kept"
+for l in "lights agree" "1E41 40 lights agree" "4800 40 lights agree" \
+         "4838 60 lights agree" "1E41 70 lights agree" "52E0 70 lights agree" \
+         "52E0 00 lights agree" "1E61 00 lights agree" "011B 00 lights agree"; do
+    says 19 "$l"
+done
+check "hotkey: the lock keys, in order, after the chooser" sh -c \
+    "tr -d '\r' <O19.TXT | grep -A9 'toggles kept' | tail -8 | cut -c1-7 | tr '\n' ' ' |
+     grep -qx '1E41 40 4800 40 4838 60 1E41 70 52E0 70 52E0 00 1E61 00 011B 00 '"
+# F4: a hotkey once taken is taken until released
+says 44 "key 2D"
+says 44 "screen kept"
+says 45 "key 2F"
+says 46 "key 2D"
+says 46 "screen kept"
+# the grammar: refused, the hotkey unchanged; every key; any case, any
+# order
+for k in 30 31 32 33 34 35 36 37; do
+    rc $k 1
+    says $k "not a hotkey (Ctrl, Alt, Shift and one of F1-F12, A-Z, 0-9, joined by +):"
+done
+rc 38 1
+says 38 "a hotkey needs Ctrl or Alt, or it would take ordinary typing: 'SHIFT+F5'"
+says 39 "hotkey Ctrl+Alt+F12"
+for n in F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 A B C D E F G H I J K L M \
+         N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9; do
+    says 40 "hotkey Ctrl+$n"
+done
+check "hotkey: 48 key names" [ "$(grep -c '^hotkey Ctrl+' O40.TXT)" -eq 48 ]
+says 41 "hotkey Ctrl+Shift+F5"
+says 42 "hotkey Ctrl+Alt+Shift+Z"
+says 43 "hotkey Alt+A"
+check "chooser: on page 1" grep -q 'VFD A:' s5
+check "chooser: in 40 columns" grep -q 'VFD A:' s6
+check "chooser: in 50 rows" grep -q 'VFD A:' s7
+for k in 20 21 22; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+    says $k "video state kept"
+    says $k "toggles kept"
+done
+rc 23 0
+cd ..
+
+# ------------------------------------------------------------------
+# The BIOS's keyboard buffer (M6 review).  FG RING makes it another
+# while the hotkey is pressed: where VFD cannot be sure of it (odd, a
+# head or tail outside it or off a key, too small, over the BIOS's or
+# DOS's data, one of BDA 480h and 482h 0, more than 32 keys in it) the
+# chooser does not open and nothing changes; where it can (the PC's
+# buffer wrapped, empty or full; one of 40 places at FG's, holding 32
+# keys) the chooser opens and the keys are back as they were.  FG TEAR:
+# keys a keyboard TSR puts in the buffer as the chooser closes come
+# after those typed ahead, the newest dropped if they do not fit, and
+# none of the keys typed ahead are in the buffer until the screen is
+# back.
+mkdir -p kbring
+cat > kbring/steps.txt <<'EOS'
+vfd mount a: c:\hk >c:\o1.txt
+call rc 1
+fg ring d1 d +1 +41 +1 +1 >c:\o2.txt
+fg ring d2 d +0 +40 +40 +0 >c:\o3.txt
+fg ring d3 d 1e 3e 1f 1e >c:\o4.txt
+fg ring d4 d 1e 3e 1e 50 >c:\o5.txt
+fg ring d5 d +0 +1e +0 +4 >c:\o6.txt
+fg ring d6 d 1e 60 1e 22 >c:\o7.txt
+fg ring d7 d 0 3e 1e 1e >c:\o8.txt
+fg ring d8 d +0 +50 +0 +42 >c:\o9.txt
+fg ring d9 d 100 140 100 104 >c:\o10.txt
+fg ring k1 k 1e 3e 3a 22 >c:\o11.txt
+fg ring k2 k 1e 3e 2a 2a >c:\o12.txt
+fg ring k3 k 1e 3e 20 1e >c:\o13.txt
+fg ring k4 k +0 +50 +40 +30 >c:\o14.txt
+fg tear t1 4 >c:\o15.txt
+fg tear t2 3 >c:\o16.txt
+vfd unload >c:\o17.txt
+call rc 17
+EOS
+{
+    for m in d1 d2 d3 d4 d5 d6 d7 d8 d9; do
+        printf 'wait %s\nkey ctrl-alt-f12\nsleep 4\nkey x\n' $m
+    done
+    for m in k1 k2 k3 k4; do
+        printf 'wait %s\nkey ctrl-alt-f12\nuntil VFD A:\nkey esc\ngone VFD A:\nkey x\n' $m
+    done
+    printf 'wait t1\nkey a b c d e f g h i j k l m\nkey ctrl-alt-f12\nuntil VFD A:\nkey esc\ngone VFD A:\n'
+    # (no "gone" at the end: QEMU may be off by then)
+    printf 'wait t2\nkey a ret\nkey ctrl-alt-f12\nuntil VFD A:\nkey down esc\n'
+} > kbring/keys.txt
+BASE=hotkey.base.img KEYS=$work/kbring/keys.txt bootc kbring
+rm -f hotkey.base.img
+cd kbring || exit 2
+rc 1 0
+for k in 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+    says $k "video state kept"
+    says $k "toggles kept"
+    says $k "ring kept"
+done
+says 15 "keys 1E 30 2E 20 12 21 22 23 17 24 25 26 32 30 31"
+check "kbring: typed ahead first, then 2 of the 4 put as it closes" sh -c \
+    "tr -d '\r' <O15.TXT | grep -qx 'keys 1E 30 2E 20 12 21 22 23 17 24 25 26 32 30 31 '"
+check "kbring: typed ahead first, then the 3 put as it closes" sh -c \
+    "tr -d '\r' <O16.TXT | grep -qx 'keys 1E 1C 30 31 32 '"
+says 15 "teardown saw 00 keys"
+says 16 "keys 1E 1C 30 31 32"
+says 16 "teardown saw 00 keys"
+rc 17 0
 cd ..
 
 # ------------------------------------------------------------------

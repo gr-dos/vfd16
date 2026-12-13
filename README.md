@@ -6,14 +6,15 @@ floppy image files on a hard disk or CF card served as a real `A:` or
 drive while a program (an installer asking for disk 2) keeps running.
 The plan is [issue #1](https://github.com/gr-dos/vfd16/issues/1).
 
-**Status: M5, the chooser.** `VFD.COM` serves raw floppy images
+**Status: M6, the hotkey.** `VFD.COM` serves raw floppy images
 as up to two read-only drives, `A:` and `B:` included, protects each
 image on the host while it is mounted, lists a directory of images and
-lets you change disks from a chooser that pops up over a running
-text-mode program (checked, at a safe point, seen by DOS as a disk
-change), and unloads, leaving DOS's drives as they were. A
-configurable hotkey, writable media and real-hardware testing are
-milestones M6 to M8, so it is not yet the tool the issue asks for:
+lets you change disks from a chooser that a configurable hotkey pops up
+over a running text-mode program, leaving its screen, cursor, page and
+keyboard state as they were (the disk change checked, at a safe point,
+seen by DOS as a disk change), and unloads, leaving DOS's drives as
+they were. Writable media and real-hardware testing are milestones M7
+and M8, so it is not yet the tool the issue asks for:
 
 - [`docs/design.md`](docs/design.md): the design decision record. It
   covers the architectures compared, the one chosen and why, drive
@@ -31,7 +32,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(10,944 bytes) as a read-only block device with two units:
+(11,328 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -39,6 +40,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
     VFD MOUNT A: C:\IMAGES\DISK3.IMG    change A:'s (another format is fine)
     VFD INSERT A: C:\IMAGES\DISK4.IMG   change it as the chooser does
     VFD REFRESH                         list the directory again
+    VFD HOTKEY Ctrl+Shift+F5            make the chooser's hotkey another
     VFD EJECT A:                        empty the drive
     VFD STATUS                          what is in each drive
     VFD UNLOAD                          give the drives back to DOS
@@ -48,7 +50,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 
     A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
     A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
-    VFD installed, resident 10944 bytes
+    VFD installed, resident 11328 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -96,8 +98,13 @@ without F12) opens the chooser over it:
     += read-only = ^v Enter Esc =============+
 
 Up, Down, PgUp, PgDn, Home and End move; **Enter** changes the disk, and
-**Esc** leaves it as it is. The screen under the chooser and the cursor
-are put back as they were. The chooser reads only what `MOUNT` listed
+**Esc** leaves it as it is. The screen under the chooser, the cursor,
+the active page and the keyboard's state are put back as they were:
+keys typed before the hotkey wait for the program (the chooser reads
+only keys typed at it), and Caps, Num, Scroll Lock and Insert pressed
+in it are undone. If the BIOS's keyboard buffer is not one VFD can be
+sure of (design.md, "Keyboard state"), or holds more than 32 keys, the
+chooser does not open and nothing is touched. The chooser reads only what `MOUNT` listed
 and does no disk I/O: Enter records the image, which goes in as
 `INSERT`'s does, at the program's next DOS call, checked then. It opens
 when the program next reads or checks the keyboard, as an installer
@@ -110,7 +117,19 @@ STATUS say so): VFD does not risk losing keys. A directory that cannot
 be read to its end is refused, and `REFRESH` then keeps the list it
 had. Only one directory is listed at a time, for the
 drive it was mounted on. `REFRESH` lists it again, after images are
-added or removed on the host. Choosing another hotkey is milestone M6.
+added or removed on the host.
+
+`VFD HOTKEY` says the hotkey; `VFD HOTKEY combination` makes it
+another, until `UNLOAD` (put it after the first `MOUNT` in
+`AUTOEXEC.BAT`). A combination is modifiers and one key joined by `+`,
+in any case: **Ctrl**, **Alt** and **Shift** (either), Ctrl or Alt at
+least, so that ordinary typing is never taken, and one of **F1–F12**,
+**A–Z** or **0–9**: `Ctrl+Shift+F5`, `Alt+V`, `Ctrl+Alt+0`. The
+modifiers must be down exactly as given. There is only ever one
+hotkey; the old one goes back to programs. Avoid KEYB's Ctrl+Alt+F1
+and F2, and keys the program itself uses; F11 and F12 need an
+enhanced (101-key) keyboard, and the default is Ctrl+Alt+F10 on one
+without.
 
 ### Changing disks
 
@@ -216,6 +235,16 @@ same disk, it checks:
   too, read as without VFD; an image put in by a lowercase name marked;
   a directory that cannot be read changing nothing; no hotkey on a BIOS
   that does not offer the keyboard intercept;
+- the hotkey (M6): `HOTKEY` showing, refusing and changing it, the old
+  one then reaching the program, the new one only with its exact
+  modifiers, a letter, a hotkey held while its modifier is let go;
+  every key name; keys typed ahead kept for the program, toggles put
+  back and the lock keys working after; the chooser on page 1, in 40
+  columns and 50 rows, with the screen, cursor, video state and toggles
+  kept; the BIOS's keyboard buffer made odd, too small, misplaced or
+  too full (the chooser declining, nothing changed) or wrapped, full
+  and extended (the keys kept), and keys arriving as the chooser
+  closes coming after those typed ahead;
 - an image on a VFD drive (directly or through `SUBST`) refused; the
   single-drive alias `B:` refused with a file open through it; BPBs with
   a geometry not the format's refused;

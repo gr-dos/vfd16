@@ -3,11 +3,12 @@
 Status: **accepted** at the end of M1 (PR #2, with D9 to D11,
 "Protecting the image for the life of the mount", "Host coherence" and
 "Direct BIOS access" added in its review), and **implemented through
-M5**: safe read-only access, with the image protected for the life of
+M6**: safe read-only access, with the image protected for the life of
 the mount, on up to two drives, A: and B: included, an unload that
 leaves DOS as it was, disk changes from inside a running program, made
 at a safe point (D5, D12), and the directory catalog and text-mode
-chooser that make them. Everything marked *verified* was shown on GR-DOS (MS-DOS
+chooser that make them, opened by one configurable hotkey, with the
+program's screen, cursor, page and keyboard state kept. Everything marked *verified* was shown on GR-DOS (MS-DOS
 4.00) by `make test`, in QEMU with no floppy hardware unless stated,
 by `VFD.COM` or by the test helpers and VFDTRACE where stated; "on an
 8086" means the same disk booted in DOSBox-X with `cputype=8086`. The
@@ -816,8 +817,11 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   flags (*verified*: AH=10h and 00h, the grey arrows, F12, keypad
   Enter). Not while VFD's driver or INT 13h is busy, an
   insertion is going in, or a VFD command runs; then at a later INT 16h
-  call. A program that never calls INT 16h never sees the chooser (M6
-  considers the timer).
+  call. A program that never calls INT 16h never sees the chooser. M6
+  decided against opening it from the timer: a program that reads the
+  keyboard's port itself, or draws to the screen at any moment, would
+  have its keys taken or its screen overwritten under it, and the
+  installers the issue targets wait through INT 16h.
 - **What it does**: text modes only (BIOS modes 0 to 3, 7, from the
   BIOS data area); in any other mode it declines without touching video
   memory (*verified* in mode 4). It declines too, touching neither
@@ -833,8 +837,8 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   16 rows, a page starting at 7062h, page 8, a page size too small, a
   page start that is not page × size, and, with no EGA state, a CGA's
   page 4 and an MDA's page 1, refused; a CGA's page 3 and an MDA's page
-  0, in a real mode 7, opened). Other layouts, such as 40 columns or 43 and 50 rows, are drawn
-  where they fit; M6 tests them. It saves the 40 x 17 cells under the
+  0, in a real mode 7, opened). Other layouts are drawn where they
+  fit, centred (*verified*, M6: page 1 active, 40 columns, 50 rows). It saves the 40 x 17 cells under the
   popup, centred on the active page, and the cursor's position and
   shape, hides the cursor, and puts all of them back (*verified*: the
   whole screen and the cursor compared before and after). It runs on its
@@ -846,8 +850,73 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   through INT 2Fh by a lowercase name is marked (*verified*).
 - **Default hotkey**: Ctrl+Alt+F12 when the BIOS reports an enhanced
   keyboard (BDA 0496h bit 4), else Ctrl+Alt+F10 (an 83-key XT keyboard
-  has no F11/F12). Making it configurable, and testing on XT and V20
-  hardware, is M6.
+  has no F11/F12, and F10 is the last key it has that programs rarely
+  take with Ctrl and Alt).
+
+M6 (*verified* in QEMU):
+
+- **One hotkey, configurable**: `VFD HOTKEY` says it; `VFD HOTKEY
+  Ctrl+Shift+F5` makes it another, at once, and the old one goes to
+  programs again. The syntax: modifiers Ctrl, Alt and Shift (either
+  Shift key), at least one of Ctrl and Alt (so that ordinary typing is
+  never taken), and one key, F1 to F12, A to Z or 0 to 9 (by position:
+  scan codes, as the keyboard sends them, whatever the layout), joined
+  by `+`, in any case and order. Anything else is refused with status
+  1: no Ctrl or Alt, an unknown key (Del is not offered: Ctrl+Alt+Del
+  restarts the machine), two keys, a modifier twice. The modifiers
+  must be down **exactly**: with Ctrl+Shift+F5 the hotkey,
+  Ctrl+Alt+Shift+F5 goes to the program. F11 or F12 with a BIOS that
+  reports no enhanced keyboard is set, with a warning. The setting
+  lives in the resident copy, so it lasts until UNLOAD; a
+  `VFD HOTKEY` line after the first MOUNT in AUTOEXEC.BAT makes it
+  permanent. Conflicts to avoid: KEYB's Ctrl+Alt+F1 and F2 (layout
+  switching), and whatever the program uses.
+- **Keyboard state**: the keys typed ahead before the hotkey, still in
+  the BIOS's buffer, are taken out while the chooser is open (so that
+  it reads only keys typed at it; an Enter typed ahead would otherwise
+  choose a disk), and put back after, ahead of any typed since; up to
+  32. This is the chooser's first act, before the screen or cursor is
+  touched, and its last, after both are back: no foreground key is in
+  the buffer while the chooser is on the screen, for a keyboard TSR or
+  an interrupt-driven reader to see.
+  - *The buffer is checked first*, with interrupts off: VFD uses the
+    PC's (40:1Eh to 40:3Eh: BDA 480h and 482h say so, or are both 0 on
+    a BIOS that does not keep them) or one a keyboard enhancer put at
+    40:200h or above (past the BIOS's and DOS's data, 400h to 5FFh),
+    with room for 16 keys at least, its start and end even, and the
+    head and tail inside it, on a key. Anything else (odd, too small,
+    over the BIOS's data, a head or tail outside it or off a key, one
+    of 480h and 482h 0), or more than 32 keys in it: the chooser does
+    not open, and nothing is changed (*verified*: FG RING, every byte of
+    the BIOS data and of the buffer compared). The keys are counted
+    from the head and tail, not walked.
+  - *Putting them back*: the head goes back over the saved keys, so
+    they come before any typed as the chooser closed. If the buffer
+    cannot hold them all, the newest go: those typed since first, then
+    the latest of the saved ones (*verified*: FG TEAR puts keys in the
+    buffer as the chooser closes, as a keyboard TSR would). If the
+    buffer has become one VFD cannot use, it is left alone and the
+    saved keys are lost.
+  - *Toggles*: Caps, Num and Scroll Lock and Insert (BDA 417h bits 4
+    to 7) pressed in the chooser are put back as they were. Only those
+    bits: which keys are held down (418h, 496h) is the keyboard's as it
+    is now, and is not put back. The lights: VFD does not send them;
+    an AT-class BIOS compares 417h with its record of the lights (497h
+    bits 0 to 2) at each INT 16h call and sends the keyboard a command
+    when they differ (IBM's AT BIOS and SeaBIOS do), so they follow at
+    the program's next keyboard call (*verified* on SeaBIOS: after the
+    chooser, 497h agrees with 417h, and Caps, Num and Scroll Lock then
+    toggle and translate keys as before). A BIOS that sends the lights
+    only from INT 9 would show the old lights until the next lock key;
+    an XT has none. Physical lights, and Insert (SeaBIOS does not
+    toggle it), are M8's to check on hardware.
+- **Held keys**: the shift keys' state is the BIOS's, from the keys'
+  own make and break codes, which all reach it (only the hotkey's make
+  code is taken). Once the hotkey's make code is taken, every make of
+  that key is taken until its break, whatever the modifiers do
+  meanwhile: with Alt+V, letting Alt go before V would otherwise let
+  V's repeats type v. A new press needs the modifiers again
+  (*verified*).
 
 ## Minimum CPU and DOS
 
