@@ -225,9 +225,12 @@ slots:    times NSLOT * S_size db 0
 ; (design.md, "Directory catalog"), and the popup's state
 hotscan:  db 58h                ; the hotkey with Ctrl+Alt: F12 (58h), or
                                 ; F10 (44h) with no enhanced keyboard
-kbint15:  db 0                  ; 1: the BIOS's INT 9 calls INT 15h
-                                ; AH=4Fh (AT and later): the hotkey is
-                                ; taken there, else in INT 9 (an XT)
+kbmode:   db 0                  ; where the hotkey is taken: 1 at INT 15h
+                                ; AH=4Fh (the BIOS says it calls it: AT
+                                ; and later), 2 at INT 9 (an IBM PC or
+                                ; XT by its model byte, whose keyboard
+                                ; latch can be read twice), 0 nowhere:
+                                ; no hotkey
 popreq:   db 0                  ; 1: the hotkey was pressed
 hotdown:  db 0                  ; 1: and is still down
 inchoose: db 0                  ; 1: the chooser is open
@@ -401,23 +404,32 @@ int13:  pushf
 ; from the keyboard and recorded (popreq); nothing else is done there.
 ; Every other key goes on to the BIOS, the hotkey too when there is no
 ; catalog.  Where the BIOS's INT 9 offers each scan code to INT 15h
-; AH=4Fh (AT and later), it is taken there: the BIOS has read the
-; keyboard, and is told to drop the key (CF clear).  On an XT, whose
-; BIOS does not, INT 9 looks at the scan code first (port 60h, which an
-; XT's keyboard latch keeps for the BIOS to read again).
+; AH=4Fh (it says so: AT and later), it is taken there: the BIOS has
+; read the keyboard, and is told to drop the key (CF clear).  On an IBM
+; PC or XT (its model byte), whose BIOS does not, INT 9 looks at the
+; scan code first (port 60h, which an XT's keyboard latch keeps for the
+; BIOS to read again; not so an AT's controller, where a read takes
+; the byte).  On anything else there is no hotkey (kbmode 0).  Whatever
+; is passed on gets the caller's registers and flags, as they came.
 
-int15:  cmp ah, 4Fh
+int15:  pushf
+        cmp ah, 4Fh
+        jne .chain
+        cmp byte [cs:kbmode], 1
         jne .chain
         call ishot
         jne .chain
+        popf
         push bp
         mov bp, sp
         and byte [bp + 6], 0FEh         ; CF clear: the BIOS drops it
-        pop bp
+        pop bp                          ; (the only flag changed)
         iret
-.chain: jmp far [cs:old15]
+.chain: popf
+        jmp far [cs:old15]
 
-int9:   cmp byte [cs:kbint15], 0
+int9:   pushf
+        cmp byte [cs:kbmode], 2
         jne .chain
         push ax
         in al, 60h
@@ -432,10 +444,12 @@ int9:   cmp byte [cs:kbint15], 0
         mov al, 20h
         out 20h, al
         pop ax
+        popf
         iret
 .pchain:
         pop ax
-.chain: jmp far [cs:old9]
+.chain: popf
+        jmp far [cs:old9]
 
 ; ishot: is scan code AL the hotkey, with Ctrl and Alt down and a
 ; catalog to choose from?  ZF if so: the key is taken, and the chooser
@@ -478,8 +492,11 @@ ishot:  push ax
 ; there (AH=01h, 11h), and if not the CPU halts until the next interrupt.
 ; At every read or check of the keyboard, a hotkey pressed opens the
 ; chooser (trychoose).  The BIOS gets the caller's registers and flags.
+; With no catalog every call goes straight to the BIOS.
 
 int16:  pushf
+        cmp word [cs:catslot], 0
+        je .chain
         cmp ah, 00h
         je .wait
         cmp ah, 10h
@@ -499,8 +516,20 @@ int16:  pushf
         call far [cs:old16]
         pop ax
         jnz .chain                      ; yes: the BIOS reads it
-        sti
-        hlt
+        cli                             ; none: but did one come since
+        push ds                         ; the BIOS looked (its buffer's
+        push ax                         ; head and tail), or the hotkey?
+        xor ax, ax
+        mov ds, ax
+        mov ax, [41Ah]
+        cmp ax, [41Ch]
+        pop ax
+        pop ds
+        jne .wait
+        cmp byte [cs:popreq], 0
+        jne .wait
+        sti                             ; interrupts on only as HLT runs:
+        hlt                             ; one now wakes it
         jmp .wait
 
 ; trychoose: open the chooser if the hotkey was pressed and VFD is not
@@ -561,8 +590,8 @@ trychoose:
         popf
 .r:     ret
 
-; chooser: the popup.  Text modes only (0 to 3, and 7): in any other
-; mode nothing is touched.  The area under it, the cursor's position and
+; chooser: the popup.  Text modes only (0 to 3, and 7), on a screen
+; and page it fits in: else nothing is touched.  The area under it, the cursor's position and
 ; shape are saved and put back.  Keys come from the BIOS (old16): Up,
 ; Down, PgUp, PgDn, Home, End move; Enter asks for the image (INT 2Fh
 ; AL=1: recorded, in at the next safe point) and closes; Esc closes.
@@ -578,21 +607,41 @@ chooser:
         mov cl, 07h
         cmp al, 7
         je .text
-        ret                             ; graphics: declined
+.no:    ret                             ; graphics: declined
 .text:  mov [vseg], bx
         mov [cfr], cl
-        mov ax, [es:44Eh]
-        mov [vstart], ax
-        mov al, [es:462h]
+        mov al, [es:462h]               ; the page: one of 8
+        cmp al, 8
+        jae .no
         mov [vpage], al
-        mov ax, [es:44Ah]
+        mov ax, [es:44Ah]               ; columns: CWID at least
+        cmp ax, CWID
+        jb .no
         mov [vcols], ax
-        mov cl, [es:484h]               ; rows - 1 (EGA on), else 0
+        mov cl, 25                      ; rows: 25 on a BIOS that does not
+        cmp byte [es:487h], 0           ; keep them (no EGA's state: a
+        je .rows                        ; CGA's or MDA's), else the BIOS's
+        mov cl, [es:484h]               ; (rows - 1)
         inc cl
-        cmp cl, CHGT
-        ja .rows
-        mov cl, 25
-.rows:  sub cl, CHGT                      ; the popup's top left: centred
+        jz .no
+.rows:  cmp cl, CHGT                    ; CHGT at least
+        jb .no
+        mov al, cl                      ; the page, from its start, must
+        xor ah, ah                      ; end in the 32K the segment has
+        mul word [vcols]                ; (no wrap of the offset)
+        test dx, dx
+        jnz .no
+        shl ax, 1
+        jc .no
+        mov dx, [es:44Eh]
+        test dl, 1
+        jnz .no
+        add ax, dx
+        jc .no
+        cmp ax, 8000h
+        ja .no
+        mov [vstart], dx
+        sub cl, CHGT                    ; the popup's top left: centred
         shr cl, 1
         mov al, cl
         xor ah, ah
@@ -775,8 +824,12 @@ find_current:
         mov si, chpath
         mov bx, [catslot]
         lea di, [bx + S.imgpath]
-.c:     mov ah, [si]
-        cmp ah, [di]
+.c:     mov ah, [si]                    ; as DOS compares names: a-z
+        call upper_ah                   ; as A-Z (the name the insertion
+        mov dl, ah                      ; call was given is kept as it
+        mov ah, [di]                    ; came)
+        call upper_ah
+        cmp ah, dl
         jne .no
         inc si
         inc di
@@ -788,6 +841,14 @@ find_current:
 .no:    pop ax
         inc al
         jmp .l
+.r:     ret
+
+upper_ah:
+        cmp ah, 'a'
+        jb .r
+        cmp ah, 'z'
+        ja .r
+        sub ah, 20h
 .r:     ret
 
 ; area_save, area_restore: the screen under the popup, to and from chbuf
@@ -2702,8 +2763,19 @@ install:
         jnz .xt
         test byte [es:bx + 5], 10h
         jz .xt
-        mov byte [kbint15], 1
-.xt:
+        mov byte [kbmode], 1
+        jmp .kb
+.xt:    mov ax, 0F000h                  ; no: an IBM PC (FFh) or XT (FEh,
+        mov es, ax                      ; FBh), by its model byte?  Else
+        mov al, [es:0FFFEh]             ; no hotkey: a port 60h read is
+        cmp al, 0FFh                    ; not known to be safe
+        je .isxt
+        cmp al, 0FEh
+        je .isxt
+        cmp al, 0FBh
+        jne .kb
+.isxt:  mov byte [kbmode], 2
+.kb:
         xor ax, ax                      ; the hotkey: F12 with an enhanced
         mov es, ax                      ; keyboard (it has one), else F10
         test byte [es:496h], 10h
@@ -2804,6 +2876,7 @@ dir_check:
         inc cx
         rep movsb
         call scan_dir
+        jc fail_scan
         cmp byte [catn], 0
         jne .some
         mov dx, m_noimages
@@ -2821,7 +2894,8 @@ dir_check:
 ; scan_dir: the catalog (catn, catmore, catalog) of the directory catdir,
 ; in this copy: every file of a standard image size (160K to 2.88M),
 ; by name; the first MAXCAT kept.  Hidden and system files, and
-; directories, are not looked at.
+; directories, are not looked at.  CF and AX = DOS's error if the
+; directory could not be read to its end (an empty one can).
 scan_dir:
         mov byte [catn], 0
         mov word [catmore], 0
@@ -2849,12 +2923,40 @@ scan_dir:
         xor cx, cx
         mov dx, chpath
         int 21h
-        jc .r
+        jnc .f
+        cmp ax, 2                       ; no file at all: empty
+        je .end
+        jmp .err
 .f:     call scan_one
         mov ah, 4Fh
         int 21h
         jnc .f
+.err:   cmp ax, 18                      ; no more files: the end
+        stc
+        jne .r
+.end:   clc
 .r:     ret
+
+; fail_scan: "vfd: cannot list the directory 'DIR' (DOS error N)",
+; status 2, for scan_dir's error AX
+fail_scan:
+        push ax
+        mov si, m_prefix
+        call puts
+        mov si, m_cantlist
+        call puts
+        mov si, m_q1
+        call puts
+        mov si, catdir
+        call puts
+        mov si, m_doserr
+        call puts
+        pop ax
+        call putdec
+        mov si, m_rparen
+        call puts
+        mov al, 2
+        jmp exit
 
 ; scan_one: the file DTA found, into the catalog if it is an image
 scan_one:
@@ -2989,7 +3091,10 @@ cat_line:
         call putdec
         mov si, m_more2
         call puts
-.hot:   mov si, m_hotf12
+.hot:   mov si, m_hotnone
+        cmp byte [es:kbmode], 0
+        je .k
+        mov si, m_hotf12
         cmp byte [es:hotscan], 58h
         je .k
         mov si, m_hotf10
@@ -3653,7 +3758,8 @@ cmd_refresh:
         mov cx, CATDIRSZ
         rep movsb
         pop ds
-        call scan_dir
+        call scan_dir                   ; on error the resident catalog
+        jc fail_scan                    ; stays as it was
         mov byte [dirmode], 1
         mov es, [rseg]
         pop bx
@@ -4215,6 +4321,10 @@ m_more1:   db ' (', 0
 m_more2:   db ' more not listed)', 0
 m_hotf12:  db ', Ctrl+Alt+F12', 13, 10, 0
 m_hotf10:  db ', Ctrl+Alt+F10', 13, 10, 0
+m_hotnone: db ', no hotkey (the keyboard BIOS offers no safe way to take it)', 13, 10, 0
+m_cantlist: db 'cannot list the directory', 0
+m_doserr: db "' (DOS error ", 0
+m_rparen: db ')', 13, 10, 0
 m_noimages: db 'no floppy images (160K to 2.88M) in', 0
 m_dirlong: db 'the directory', 39, 's name is too long', 0
 m_nocat:   db 'no directory is mounted', 0

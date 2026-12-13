@@ -445,7 +445,14 @@ those of the image in the drive. MOUNT puts the first image in. A `VFD
 REFRESH` (or a re-mount) rescans. Images added on the host afterwards
 do not appear until then. One directory is listed at a time, for the
 drive it was mounted on; a MOUNT of a directory on the other drive
-lists that one instead.
+lists that one instead. A directory that cannot be read to its end
+(gone, or FindFirst or FindNext failing with anything but "no more
+files") is refused: MOUNT changes nothing, and REFRESH leaves the
+resident catalog as it was, each saying "cannot list the directory
+'C:\X' (DOS error N)" with status 2 (*verified*: a directory removed,
+and access denied and a general failure injected at FindFirst and
+part way through). An empty directory reads to its end: REFRESH lists
+no images.
 
 When an image is chosen (D5), it goes in as an **insertion** (M4,
 *verified*), which is how `VFD INSERT` works today:
@@ -768,33 +775,63 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   clear for the hotkey's make code with Ctrl and Alt down, so the BIOS
   drops it, and sets *pending*; nothing else happens in IRQ context.
   Every other key, the hotkey's release, and the hotkey when no
-  directory is mounted, go on. On an XT, whose BIOS has no such call,
-  INT 9 looks at port 60h before the BIOS does (an XT's keyboard latch
-  keeps the byte). *Verified*: peeking at port 60h in INT 9 is **not**
-  safe on an AT-class controller as QEMU emulates it, where a read takes
-  the byte: an E0-prefixed key (the grey arrows) then reached programs
-  twice. The XT path is not tested (M6/M8, on hardware). A hotkey held
-  down, repeating, opens the chooser once (*verified*, with the key
-  going down again after the chooser closed).
+  directory is mounted, go on, with the caller's registers and flags as
+  they came (*verified*: a keyboard TSR beneath VFD, KBSPY, finds the
+  live flags at each INT 9, 15h and 16h entry equal to those the INT
+  pushed, and an unrelated INT 15h call's flags, CF included, and
+  registers unchanged); on the hotkey only CF is changed, in the flags
+  the BIOS gets back. On an IBM PC or XT (model byte FFh, FEh or FBh),
+  whose BIOS has no such call, INT 9 looks at port 60h before the BIOS
+  does (an XT's keyboard latch keeps the byte). *Verified*: peeking at
+  port 60h in INT 9 is **not** safe on an AT-class controller as QEMU
+  emulates it, where a read takes the byte: an E0-prefixed key (the
+  grey arrows) then reached programs twice. So on a machine that is
+  neither (a BIOS that does not say it calls AH=4Fh, and no PC or XT
+  model byte) there is **no hotkey**: MOUNT and STATUS say so, and every
+  key goes to the program untouched (*verified*, with KBSPY making the
+  BIOS say so). The XT path is not tested (M6/M8, on hardware). A
+  hotkey held down, repeating, opens the chooser once (*verified*, with
+  the key going down again after the chooser closed).
 - **Where it opens**: at the INT 16h hook, when the foreground program
   reads or checks the keyboard (AH=00h, 01h, 10h, 11h), as an installer
   waiting for "insert disk 2" does, and as DOS's console does. For a
   read that waits (AH=00h, 10h), VFD waits itself: it asks the BIOS
   whether a key is there (AH=01h, 11h), and if not halts until the next
   interrupt, so that a hotkey pressed while the program is already
-  waiting is seen at once. Not while VFD's driver or INT 13h is busy, an
+  waiting is seen at once. A key or the hotkey arriving between the
+  BIOS's answer and the halt is not left to the next timer tick: with
+  interrupts off, VFD looks again at the BIOS's buffer (its head and
+  tail, BDA 41Ah and 41Ch) and at the hotkey's flag, and halts with
+  `STI; HLT`, which lets an interrupt in only once the halt has begun.
+  With no directory mounted every INT 16h call goes straight to the
+  BIOS. Keys read through VFD, with and without a catalog, are those
+  read without it, extended keys included, with the same registers and
+  flags (*verified*: AH=10h and 00h, the grey arrows, F12, keypad
+  Enter). Not while VFD's driver or INT 13h is busy, an
   insertion is going in, or a VFD command runs; then at a later INT 16h
   call. A program that never calls INT 16h never sees the chooser (M6
   considers the timer).
 - **What it does**: text modes only (BIOS modes 0 to 3, 7, from the
   BIOS data area); in any other mode it declines without touching video
-  memory (*verified* in mode 4). It saves the 40 x 17 cells under the
+  memory (*verified* in mode 4). It declines too, touching neither
+  video memory nor the cursor, unless the screen fits it: at least 40
+  columns (BDA 44Ah) and 17 rows (BDA 484h plus one, where the BIOS
+  keeps it: an EGA or later, which BDA 487h shows; else 25, as a CGA or
+  MDA BIOS has), a page from 0 to 7, and the page (from its start, BDA
+  44Eh, even, for rows × columns cells) ending inside the 32K of the
+  video segment, no offset wrapping (*verified*, with the BIOS data
+  made to say 39 columns, 16 rows, a page starting at 7062h, and page
+  8). Other layouts, such as 40 columns or 43 and 50 rows, are drawn
+  where they fit; M6 tests them. It saves the 40 x 17 cells under the
   popup, centred on the active page, and the cursor's position and
   shape, hides the cursor, and puts all of them back (*verified*: the
   whole screen and the cursor compared before and after). It runs on its
   own 512-byte stack, reads keys from the BIOS (the original INT 16h),
   and does no disk I/O and no DOS call (D5): Enter only records the
   image (INT 2Fh AL=1). If that is refused (busy) it beeps and stays.
+  The image in the drive is found in the list by its full name, letters
+  compared as DOS compares them (a to z as A to Z): an image put in
+  through INT 2Fh by a lowercase name is marked (*verified*).
 - **Default hotkey**: Ctrl+Alt+F12 when the BIOS reports an enhanced
   keyboard (BDA 0496h bit 4), else Ctrl+Alt+F10 (an 83-key XT keyboard
   has no F11/F12). Making it configurable, and testing on XT and V20

@@ -31,7 +31,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(10,784 bytes) as a read-only block device with two units:
+(10,912 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -48,7 +48,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 
     A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
     A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
-    VFD installed, resident 10784 bytes
+    VFD installed, resident 10912 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -103,7 +103,12 @@ and does no disk I/O: Enter records the image, which goes in as
 when the program next reads or checks the keyboard, as an installer
 waiting for "insert disk 2" does; a program that never does (one that
 reads the keyboard's port itself) never shows it. In a graphics mode the
-hotkey does nothing. Only one directory is listed at a time, for the
+hotkey does nothing, as on a screen or page too small for the chooser.
+On a machine whose BIOS does not offer the keyboard intercept (INT 15h
+AH=4Fh) and that is not an IBM PC or XT, there is no hotkey (MOUNT and
+STATUS say so): VFD does not risk losing keys. A directory that cannot
+be read to its end is refused, and `REFRESH` then keeps the list it
+had. Only one directory is listed at a time, for the
 drive it was mounted on. `REFRESH` lists it again, after images are
 added or removed on the host. Choosing another hotkey is milestone M6.
 
@@ -205,7 +210,12 @@ same disk, it checks:
   screen, the image in the drive marked and selected, scrolling; every
   key; Esc changing nothing; an installer reading disk 1, choosing disk
   2 and reading it; the screen and cursor put back; `REFRESH`; the
-  hotkey held down; a graphics mode left untouched;
+  hotkey held down; a graphics mode, and screens or pages the chooser
+  does not fit, left untouched; a keyboard TSR beneath VFD getting
+  every call with the caller's flags and registers; keys, extended ones
+  too, read as without VFD; an image put in by a lowercase name marked;
+  a directory that cannot be read changing nothing; no hotkey on a BIOS
+  that does not offer the keyboard intercept;
 - an image on a VFD drive (directly or through `SUBST`) refused; the
   single-drive alias `B:` refused with a file open through it; BPBs with
   a geometry not the format's refused;
@@ -264,6 +274,9 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   the middle of a long read
 - `tests/fg.asm`: test helper that waits for a key as an installer does
   (in a text or graphics mode), and says whether its screen was kept
+- `tests/kbspy.asm`: test helper, a keyboard TSR loaded beneath VFD
+  that checks the calls VFD passes on, and can make the BIOS deny the
+  keyboard intercept or a directory search fail
 - `tests/keys.py`: test helper that types at QEMU and reads its screen
 - `tests/vfdx.asm`: test helper that drives VFD's INT 2Fh calls and its
   safe point directly

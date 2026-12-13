@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -50,7 +50,7 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" \
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
@@ -449,7 +449,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -1466,9 +1466,18 @@ cd ..
 # image goes in at the next safe point.  An installer (FG INST) reads
 # disk 1, has disk 2 chosen, and reads it.  REFRESH sees an image added
 # on the host.  In a graphics mode the hotkey changes nothing.
+# KBSPY, a keyboard TSR loaded beneath VFD, checks that every call VFD
+# passes on (INT 9, 15h, 16h) reaches it with the caller's flags and
+# registers; FG KEYS reads keys (extended ones too) with VFD not
+# loaded, loaded with no catalog, and with one: the same each time.
+# The chooser declines a screen or page it does not fit; marks an image
+# put in by a lowercase name; a REFRESH or MOUNT whose directory cannot
+# be read to its end (gone, or an error KBSPY makes) changes nothing.
+# Last, with a BIOS that says it does not call INT 15h AH=4Fh, and not
+# an XT: no hotkey, and keys as without VFD.
 cp before.img choose.base.img
 cb="choose.base.img@@$HD_OFFSET"
-mmd -i "$cb" ::CAT0 ::CAT1 ::CAT2 ::CAT65 ::EXTRA || exit 2
+mmd -i "$cb" ::CAT0 ::CAT1 ::CAT2 ::CAT65 ::EXTRA ::CATX || exit 2
 head -c 1000 /dev/urandom > odd.img
 printf 'notes\r\n' > notes.txt
 mcopy -i "$cb" notes.txt ::CAT0/NOTES.TXT && mcopy -i "$cb" odd.img ::CAT0/BAD.IMG &&
@@ -1487,12 +1496,21 @@ while [ $i -ge 0 ]; do
     mformat -C -f 160 -v $n -i cat.img :: && mcopy -i "$cb" cat.img ::CAT65/$n.IMG || exit 2
     i=$((i - 1))
 done
+mcopy -i "$cb" cat.img ::CATX/X1.IMG && mcopy -i "$cb" cat.img ::CATX/X2.IMG || exit 2
 mkdir -p choose
 cat > choose/steps.txt <<'EOS'
+kbspy load >c:\o23.txt
+fg keys k0 >c:\o24.txt
+kbspy report >c:\o25.txt
+vfd mount b: c:\extra\d3.img >c:\o26.txt
+call rc 26
+fg keys kn >c:\o27.txt
+vfd eject b: >nul
 vfd mount a: c:\cat0 >c:\o1.txt
 call rc 1
 vfd mount a: c:\cat65 >c:\o2.txt
 call rc 2
+fg keys k1 >c:\o28.txt
 vfd >c:\o3.txt
 fg wait w1 >c:\o4.txt
 vfd >c:\o5.txt
@@ -1510,16 +1528,61 @@ vfd refresh >c:\o14.txt
 call rc 14
 fg wait w5 >c:\o15.txt
 vfd >c:\o16.txt
+vfdx flags a: c:\cat2\d2.img >c:\o29.txt
+vfd >c:\o30.txt
+fg wait w8 >c:\o31.txt
 vfd mount a: c:\cat1 >c:\o17.txt
 call rc 17
 fg graph g1 >c:\o18.txt
 vfd >c:\o19.txt
 fg wait w6 >c:\o20.txt
 fg wait w7 >c:\o22.txt
+fg narrow n1 >c:\o32.txt
+fg short n2 >c:\o33.txt
+fg offset n3 >c:\o34.txt
+fg page n4 >c:\o35.txt
+kbspy report >c:\o36.txt
+vfd mount a: c:\catx >c:\o37.txt
+call rc 37
+vfd insert a: c:\extra\d3.img >nul
+del c:\catx\x1.img
+del c:\catx\x2.img
+rd c:\catx
+vfd refresh >c:\o38.txt
+call rc 38
+vfd >c:\o39.txt
+vfd mount a: c:\cat65 >c:\o40.txt
+call rc 40
+kbspy fail 4f 31 3
+vfd refresh >c:\o41.txt
+call rc 41
+kbspy fail 4e 5
+vfd refresh >c:\o42.txt
+call rc 42
+kbspy fail 4f 31 3
+vfd mount a: c:\cat2 >c:\o43.txt
+call rc 43
+vfd >c:\o44.txt
 vfd unload >c:\o21.txt
 call rc 21
+kbspy noc0
+vfd mount a: c:\cat2 >c:\o45.txt
+call rc 45
+fg keys k2 >c:\o46.txt
+fg wait w9 >c:\o47.txt
+vfd unload >c:\o48.txt
+call rc 48
+kbspy c0
 EOS
 cat > choose/keys.txt <<'EOS'
+# k0, kn, k1: keys read with AH=10h and 00h, extended ones too (eight
+# keys for eight reads: SeaBIOS's AH=00h returns F12 too)
+wait k0
+key a up f12 kp_enter a up kp_enter b
+wait kn
+key a up f12 kp_enter a up kp_enter b
+wait k1
+key a up f12 kp_enter a up kp_enter b
 # w1: the chooser as it opens, then End, Enter
 wait w1
 key ctrl-alt-f12
@@ -1568,6 +1631,14 @@ until VFD A:
 screen s6
 key end ret
 key x
+# w8: the image in the drive, put in by a lowercase name: marked
+wait w8
+key ctrl-alt-f12
+until VFD A:
+screen s9
+key esc
+gone VFD A:
+key x
 # g1: graphics: the hotkey does nothing visible
 wait g1
 key ctrl-alt-f12
@@ -1592,6 +1663,33 @@ up f12 alt ctrl
 sleep 2
 screen s8
 key x
+# n1 to n4: a screen or page the chooser does not fit: declined
+wait n1
+key ctrl-alt-f12
+sleep 2
+screen s11
+key x
+wait n2
+key ctrl-alt-f12
+sleep 2
+screen s12
+key x
+wait n3
+key ctrl-alt-f12
+sleep 2
+screen s13
+key x
+wait n4
+key ctrl-alt-f12
+sleep 2
+screen s14
+key x
+# k2, w9: no hotkey (the BIOS does not call INT 15h AH=4Fh, not an XT):
+# FG gets Ctrl+Alt+F12 itself
+wait k2
+key a up f12 kp_enter a up kp_enter b
+wait w9
+key ctrl-alt-f12
 EOS
 BASE=choose.base.img KEYS=$work/choose/keys.txt bootc choose
 rm -f choose.base.img
@@ -1649,7 +1747,62 @@ check "chooser: the hotkey in graphics mode does not open it later" sh -c "! gre
 says 22 "key 2D"
 says 22 "screen kept"
 check "chooser: a held hotkey opens it once" sh -c "! grep -q 'VFD A:' s8"
+# keys: as without VFD, with a catalog or not; KBSPY's calls unchanged
+for k in 24 27 28 46; do
+    for e in "10h: 1E61" "10h: 48E0" "10h: 8600" "10h: E00D" "00h: 1E61" "00h: 4800" "00h: 1C0D" "00h: 3062"; do
+        says $k "$e"
+    done
+done
+says 24 "registers kept"
+check "keys: no line has a register changed" sh -c "! grep -q 'registers changed' O24.TXT O27.TXT O28.TXT O46.TXT"
+check "keys: VFD with no catalog reads them as without it" cmp -s O24.TXT O27.TXT
+check "keys: VFD with a catalog reads them as without it" cmp -s O24.TXT O28.TXT
+check "keys: VFD with no hotkey reads them as without it" cmp -s O24.TXT O46.TXT
+for k in 25 36; do
+    says $k "int9: called, flags changed 0"
+    says $k "int15: called, flags changed 0"
+    says $k "int16: called, flags changed 0"
+    says $k "int15 4Fh: called"
+    says $k "int15 E9h, flags set: flags kept, registers kept"
+    says $k "int15 E9h, flags clear: flags kept, registers kept"
+done
+says 36 "2D AD"
+# the image put in by a lowercase name
+says 30 "A: is c:\\cat2\\d2.img"
+check "chooser: D2, put in by a lowercase name, marked and selected" grep -q '^S|.*\* D2       IMG' s9
+says 31 "screen kept"
+# a screen or page it does not fit
+n=11
+for k in 32 33 34 35; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+    check "chooser: declined (s$n)" sh -c "! grep -q 'VFD A:' s$n"
+    n=$((n + 1))
+done
+# a directory that cannot be read: nothing changes
+rc 37 0
+rc 38 2
+says 38 "cannot list the directory 'C:\\CATX' (DOS error 3)"
+says 39 "A: chooses from 'C:\\CATX': 2 images"
+says 39 "A: is C:\\EXTRA\\D3.IMG"
+rc 40 0
+rc 41 2
+says 41 "cannot list the directory 'C:\\CAT65' (DOS error 31)"
+rc 42 2
+says 42 "cannot list the directory 'C:\\CAT65' (DOS error 5)"
+rc 43 2
+says 43 "cannot list the directory 'C:\\CAT2' (DOS error 31)"
+says 44 "A: chooses from 'C:\\CAT65': 64 images (1 more not listed)"
+says 44 "A: is C:\\CAT65\\I00.IMG"
 rc 21 0
+# no hotkey
+rc 45 0
+says 45 "no hotkey"
+says 47 "key 8C"
+says 47 "screen kept"
+rc 48 0
 cd ..
 
 # ------------------------------------------------------------------

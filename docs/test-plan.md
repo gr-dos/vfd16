@@ -274,10 +274,44 @@ and checks the whole screen, the cursor and its shape afterwards.
 - **A held hotkey**: Esc closes the chooser while the hotkey is still
   down; the key repeating does not open it again (caught by a mutant
   that drops the guard).
+- **Transparency** (`tests/kbspy.asm`, KBSPY, a keyboard TSR loaded
+  beneath VFD): at every INT 9, 15h and 16h call VFD passes on, the
+  live flags are those the INT pushed; an unused INT 15h function
+  (AH=E9h) called with every arithmetic flag and DF set, and with none,
+  arrives with those flags and its registers; the scan codes the BIOS
+  offers at AH=4Fh. First with VFD not loaded (the check itself), then
+  after the chooser's sessions.
+- **Keys read through VFD** (FG KEYS): eight keys, the grey Up, F12 and
+  keypad Enter among them, read with AH=10h and 00h, with known
+  registers and flags: the same values, registers and returned flags
+  with VFD not loaded, loaded with no catalog, with one, and with no
+  hotkey.
+- **Screens the chooser does not fit** (FG NARROW, SHORT, OFFSET,
+  PAGE: the BIOS data area made to say 39 columns, 16 rows, a page
+  starting at 7062h, page 8, while FG waits): the hotkey changes no byte
+  of the 32K of video memory, nor the cursor.
+- **A lowercase name**: an image put in through INT 2Fh as
+  `c:\cat2\d2.img` is marked and selected.
+- **Directories that cannot be read**: REFRESH of a removed directory;
+  REFRESH with FindFirst failing (access denied, injected by KBSPY) and
+  with the third FindNext failing (general failure); MOUNT of a
+  directory with FindNext failing. Each says why, with status 2, and
+  the catalog and the drive stay as they were.
+- **No hotkey**: KBSPY makes INT 15h AH=C0h say that INT 9 does not
+  call AH=4Fh (SeaBIOS's model byte is an AT's): MOUNT says "no
+  hotkey", Ctrl+Alt+F12 reaches the program, and keys read as without
+  VFD.
 
-What M5 does not test: the XT path (INT 9 looking at port 60h, on a
-BIOS without INT 15h AH=4Fh); modes 0, 1, 2 and 7, other pages and row
-counts; a program that never calls INT 16h. M6 and M8.
+Each of these was checked against VFD with the fix taken out (a
+mutant): flags changed in INT 15h and in INT 9, each bound of the
+screen dropped, names compared exactly, a REFRESH error ignored, the
+port 60h path used on any machine.
+
+What M5 does not test: the XT path (INT 9 looking at port 60h, on an
+IBM PC or XT); modes 0, 1, 2 and 7, other pages and row counts drawn;
+a key arriving between VFD's check and its halt (the window is closed
+by construction, not shown); a program that never calls INT 16h. M6
+and M8.
 
 ### M6: hotkey and screen restoration
 

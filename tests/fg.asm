@@ -7,13 +7,23 @@
 ; -debugcon), so that the test harness knows when to send keys.
 ;
 ;   FG WAIT marker    (INT 16h AH=10h, which returns every key) fill
-;                     the screen (page 0, 80x25) with a pattern
+;                     the screen (all 32K of B800h: every page) with
+;                     a pattern
 ;                     and put the cursor at row 5, column 7, with a
 ;                     shape of its own; wait for a key; then say "key
 ;                     XX" (its scan code), and whether the screen,
 ;                     the cursor's position and shape are as they were
 ;   FG INST marker    an installer: say what A:\DISK.ID holds, wait as
 ;                     WAIT does, then say what A:\DISK.ID holds now
+;   FG NARROW marker  as WAIT, with the BIOS data area saying the
+;   FG SHORT marker   screen is narrower (39 columns) or shorter (16
+;   FG OFFSET marker  rows) than the chooser, or the page starting too
+;   FG PAGE marker    near the end of video memory (7062h), or page 8,
+;                     while it waits (put back before it says anything)
+;   FG KEYS marker    read 8 keys, 4 with INT 16h AH=10h and 4 with
+;                     AH=00h, with known registers and flags (CF PF AF
+;                     ZF SF OF): for each, "10h: AX flags F, registers
+;                     kept" (F the flags returned, OF DF SF ZF AF PF CF)
 ;   FG GRAPH marker   in video mode 4 (CGA graphics), with a pattern in
 ;                     video memory: wait for a key; say whether video
 ;                     memory and the mode are as they were; back to
@@ -44,6 +54,24 @@
         je inst
         cmp ax, 'GR'
         je graph
+        cmp ax, 'KE'
+        je keys
+        mov bx, 044Ah                   ; NARROW: 39 columns
+        mov cx, 39
+        cmp ax, 'NA'
+        je geom
+        mov bx, 0484h                   ; SHORT: 16 rows
+        mov cx, 15
+        cmp ax, 'SH'
+        je geom
+        mov bx, 044Eh                   ; OFFSET
+        mov cx, 7062h
+        cmp ax, 'OF'
+        je geom
+        mov bx, 0462h                   ; PAGE 8
+        mov cx, 8
+        cmp ax, 'PA'
+        je geom
         mov dx, s_usage
         jmp die
 
@@ -51,12 +79,120 @@
 wait_:  call waitkey
         jmp ok
 
+; ---- NARROW, SHORT, OFFSET, PAGE: BX the BIOS data's address (a byte
+; at 462h and 484h, else a word), CX the value for the wait
+geom:   mov [gaddr], bx
+        mov [gval], cx
+        mov word [prewait], gset
+        mov word [postwait], gput
+        call waitkey
+        jmp ok
+gset:   xor ax, ax
+        mov es, ax
+        mov bx, [gaddr]
+        mov ax, [es:bx]
+        mov [gold], ax
+        mov ax, [gval]
+        cmp bx, 0462h
+        je .b
+        cmp bx, 0484h
+        je .b
+        mov [es:bx], ax
+        ret
+.b:     mov [es:bx], al
+        ret
+gput:   xor ax, ax
+        mov es, ax
+        mov bx, [gaddr]
+        mov ax, [gold]
+        mov [es:bx], ax
+nop_:   ret
+
+; ---- KEYS -------------------------------------------------------------
+KFLAGS  equ 0AD7h                       ; CF PF AF ZF SF IF OF
+keys:   call marker
+        mov si, kfns
+.k:     lodsb
+        cmp al, 0FFh
+        je .done
+        mov [kfn], al
+        push si
+        mov ax, KFLAGS
+        push ax
+        mov ax, 8888h
+        push ax
+        mov ax, 7777h
+        mov es, ax
+        mov bx, 1111h
+        mov cx, 2222h
+        mov dx, 3333h
+        mov si, 4444h
+        mov di, 5555h
+        mov bp, 6666h
+        mov ah, [kfn]
+        pop ds
+        popf
+        int 16h
+        pushf
+        mov byte [cs:kbad], 0
+        cmp bx, 1111h
+        jne .bad
+        cmp cx, 2222h
+        jne .bad
+        cmp dx, 3333h
+        jne .bad
+        cmp si, 4444h
+        jne .bad
+        cmp di, 5555h
+        jne .bad
+        cmp bp, 6666h
+        jne .bad
+        mov bx, ds
+        cmp bx, 8888h
+        jne .bad
+        mov bx, es
+        cmp bx, 7777h
+        je .good
+.bad:   mov byte [cs:kbad], 1
+.good:  pop word [cs:kfl]
+        push cs
+        pop ds
+        push cs
+        pop es
+        cld
+        mov [kax], ax
+        mov al, [kfn]
+        call puthex2
+        mov dx, s_kh
+        call putsn
+        mov al, [kax + 1]
+        call puthex2
+        mov al, [kax]
+        call puthex2
+        mov dx, s_kfl
+        call putsn
+        mov ax, [kfl]
+        and ax, 0CD5h
+        push ax
+        mov al, ah
+        call puthex2
+        pop ax
+        call puthex2
+        mov dx, s_krk
+        cmp byte [kbad], 0
+        je .p
+        mov dx, s_krc
+.p:     call puts
+        pop si
+        jmp .k
+.done:  jmp ok
+
 ; waitkey: the pattern, the cursor, the marker; a key; what changed
 waitkey:
         mov ax, 0B800h
         mov es, ax
         xor di, di
-        mov cx, 2000
+        mov cx, 16384
         xor bx, bx
 .fill:  mov al, bl                      ; characters '0' to 'o', in
         and al, 3Fh                     ; every colour on green (never
@@ -74,7 +210,7 @@ waitkey:
         pop es
         xor si, si
         mov di, scrbuf
-        mov cx, 2000
+        mov cx, 16384
         rep movsw
         pop ds
         mov ah, 2                       ; the cursor
@@ -89,10 +225,12 @@ waitkey:
         int 10h
         mov [cpos], dx
         mov [cshape], cx
+        call [prewait]
         call marker
         mov ah, 10h                     ; the key (the enhanced read: it
         int 16h                         ; would show a hotkey let through)
         mov [key], ah
+        call [postwait]
         mov ah, 3                       ; what is there now
         xor bh, bh
         int 10h
@@ -102,7 +240,7 @@ waitkey:
         mov es, ax
         xor di, di
         mov si, scrbuf
-        mov cx, 2000
+        mov cx, 16384
         repe cmpsw
         mov dx, s_skept
         je .s
@@ -283,6 +421,20 @@ puthex2:
 
 cmd:    dw 0
 mark:   dw 0
+prewait: dw nop_
+postwait: dw nop_
+gaddr:  dw 0
+gval:   dw 0
+gold:   dw 0
+kfns:   db 10h, 10h, 10h, 10h, 00h, 00h, 00h, 00h, 0FFh
+kfn:    db 0
+kbad:   db 0
+kax:    dw 0
+kfl:    dw 0
+s_kh:   db 'h: $'
+s_kfl:  db ' flags $'
+s_krk:  db ', registers kept$'
+s_krc:  db ', registers changed$'
 key:    db 0
 t_mode: db 0
 t_scr:  dw 0
@@ -290,7 +442,7 @@ cpos:   dw 0
 cshape: dw 0
 cpos2:  dw 0
 cshape2: dw 0
-s_usage: db 'fg: WAIT, INST or GRAPH and a marker', 13, 10, '$'
+s_usage: db 'fg: WAIT, INST, GRAPH, KEYS, NARROW, SHORT, OFFSET or PAGE and a marker', 13, 10, '$'
 s_nl:   db 13, 10, '$'
 s_key:  db 'key $'
 s_skept: db 'screen kept$'
