@@ -464,9 +464,12 @@ int9:   pushf
         jmp far [cs:old9]
 
 ; ishot: is scan code AL the hotkey, with exactly its modifiers down
-; (Ctrl, Alt, either Shift) and a catalog to choose from?  ZF if so: the key is taken, and the chooser
-; asked for (popreq), unless it is the key held down repeating.  Its
-; release goes on to the BIOS, which ignores it.
+; (Ctrl, Alt, either Shift) and a catalog to choose from?  ZF if so:
+; the key is taken, and the chooser asked for (popreq).  Once taken, the
+; key is taken until it is released, whatever the modifiers do meanwhile
+; (its repeats ask for nothing more; letting them through would type
+; it); a press after that needs the modifiers again.  Its release goes
+; on to the BIOS, which ignores it.
 ishot:  push ax
         mov ah, [cs:hotscan]
         or ah, 80h
@@ -476,6 +479,8 @@ ishot:  push ax
         jmp .not
 .make:  cmp al, [cs:hotscan]
         jne .not
+        cmp byte [cs:hotdown], 0        ; held down since it was taken:
+        jne .hot                        ; taken, whatever the modifiers
         push ds
         xor ax, ax
         mov ds, ax
@@ -490,8 +495,6 @@ ishot:  push ax
         jne .not
         cmp word [cs:catslot], 0
         je .not
-        cmp byte [cs:hotdown], 0        ; repeating: taken, no more
-        jne .hot
         mov byte [cs:hotdown], 1
         mov byte [cs:popreq], 1
 .hot:   pop ax
@@ -695,6 +698,8 @@ chooser:
         shl ax, 1
         add ax, [vstart]
         mov [vorig], ax
+        call kb_take                    ; the keyboard first: if the
+        jc .no                          ; BIOS's buffer will not do, no
         mov ah, 3                       ; the cursor, then hidden
         mov bh, [vpage]
         int 10h
@@ -704,7 +709,6 @@ chooser:
         mov cx, 2000h
         int 10h
         call area_save
-        call kb_take
         call find_current
         mov al, [ccur]
         cmp al, [catn]
@@ -779,8 +783,7 @@ chooser:
         mov bh, [vpage]                 ; the chooser stays
         int 10h
         jmp .loop
-.done:  call kb_give
-        call area_restore
+.done:  call area_restore
         mov ah, 1
         mov cx, [curshape]
         int 10h
@@ -788,102 +791,168 @@ chooser:
         mov bh, [vpage]
         mov dx, [curpos]
         int 10h
-        ret
+        jmp kb_give                     ; the keyboard the program's again
 
-; kb_take: the program's keyboard state, kept from the chooser: the
-; lock and Insert toggles (BDA 417h, bits 4 to 7), and the keys typed
-; ahead in the BIOS's buffer, which is emptied, so that the chooser
-; reads only keys typed at it
+; kb_take: the program's keyboard state, kept from the chooser before it
+; touches anything: the lock and Insert toggles (BDA 417h, bits 4 to 7),
+; and the keys typed ahead in the BIOS's buffer, which is emptied, so
+; that the chooser reads only keys typed at it.  CF (and nothing
+; changed) if the buffer is not one VFD can use (kbring), or holds more
+; than KBMAX keys: the chooser does not open.
 kb_take:
         push ds
+        push bp
         mov ax, 40h
         mov ds, ax
+        cli
+        call kbring
+        jc .r
+        cmp cx, KBMAX
+        ja .bad
+        mov [cs:kbn], cx
         mov al, [17h]
         and al, 0F0h
         mov [cs:ktog], al
-        call kbbounds
-        cli
-        mov si, [1Ah]
-        xor cx, cx
-        call kbcopy
-        mov [1Ah], si                   ; head = tail: empty
-        mov [cs:kbn], cx
-        sti
+        mov [1Ah], di                   ; head = tail: empty
+        xor bp, bp
+.c:     jcxz .e
+        mov ax, [si]
+        mov [cs:kbsave + bp], ax
+        add bp, 2
+        add si, 2
+        cmp si, dx
+        jb .w
+        mov si, bx
+.w:     dec cx
+        jmp .c
+.e:     clc
+        jmp .r
+.bad:   stc
+.r:     sti
+        pop bp
         pop ds
         ret
 
-; kb_give: the keys typed ahead back in the buffer, before any left
-; there (typed after the chooser's last key), as many as it holds, and
-; the toggles as they were.  (The BIOS brings the lights into line.)
+; kb_give: the chooser's last act, after the screen and cursor are back:
+; the toggles as they were, and the keys typed ahead back in the buffer,
+; ahead of any typed since (as the chooser closed).  The saved keys come
+; first: if the buffer cannot hold them all, the newest keys go (those
+; typed since first, then the latest of the saved ones).  If the buffer
+; is no longer one VFD can use, it is left alone (the keys are lost).
+; The BIOS's own state of the keys held down (BDA 418h, 496h) is not
+; touched: it is the keyboard's as it is now.
 kb_give:
         push ds
+        push bp
         mov ax, 40h
         mov ds, ax
-        call kbbounds
         cli
-        mov si, [1Ah]
-        mov cx, [cs:kbn]
-        call kbcopy
-        mov ax, dx                      ; the most it holds
-        sub ax, bx
-        shr ax, 1
-        dec ax
-        cmp cx, ax
-        jbe .c
-        mov cx, ax
-.c:     mov [1Ah], bx
-        mov di, bx
-        xor si, si
-.w:     jcxz .t
-        mov ax, [cs:kbsave + si]
-        mov [di], ax
-        add si, 2
-        add di, 2
-        dec cx
-        jmp .w
-.t:     mov [1Ch], di
         mov al, [17h]
         and al, 0Fh
         or al, [cs:ktog]
         mov [17h], al
-        sti
+        call kbring
+        jc .r
+        mov ax, dx                      ; the most it holds
+        sub ax, bx
+        shr ax, 1
+        dec ax
+        mov bp, [cs:kbn]                ; the saved keys: as many as fit
+        cmp bp, ax
+        jbe .k
+        mov bp, ax
+.k:     sub ax, bp                      ; room for those typed since:
+        cmp cx, ax                      ; the newest go
+        jbe .back
+        mov cx, ax
+        mov di, si
+.adv:   jcxz .tail
+        add di, 2
+        cmp di, dx
+        jb .a
+        mov di, bx
+.a:     dec cx
+        jmp .adv
+.tail:  mov [1Ch], di
+.back:  mov cx, bp                      ; the head back over the saved
+        shl bp, 1                       ; keys, the last of them first
+.b:     jcxz .head
+        sub si, 2
+        cmp si, bx
+        jae .s
+        mov si, dx
+        sub si, 2
+.s:     sub bp, 2
+        mov ax, [cs:kbsave + bp]
+        mov [si], ax
+        dec cx
+        jmp .b
+.head:  mov [1Ah], si
+.r:     sti
+        pop bp
         pop ds
         ret
 
-; kbbounds: the BIOS's keyboard buffer, BX to DX (offsets in 40h: BDA
-; 480h and 482h, or 1Eh to 3Eh where a BIOS does not keep them)
-kbbounds:
+; kbring: the BIOS's keyboard buffer (DS = 40h, interrupts off): BX its
+; start, DX its end (offsets in 40h), SI the head, DI the tail, CX the
+; keys in it; CF if it is not one VFD can use, and then it is not to be
+; touched.  The buffer is the PC's (1Eh to 3Eh: BDA 480h and 482h say
+; so, or are both 0 on a BIOS that does not keep them), or one put by a
+; keyboard enhancer at 200h or above (in 40h: past the BIOS's and DOS's
+; data, 400h to 5FFh), with room for 16 keys at least; its start and
+; end even, the head and tail inside it, on a key.
+kbring:
         mov bx, [80h]
         mov dx, [82h]
-        test bx, bx
-        jz .def
-        cmp dx, bx
-        ja .r
-.def:   mov bx, 1Eh
+        mov ax, bx
+        or ax, dx
+        jnz .given
+        mov bx, 1Eh                     ; not kept: the PC's own
         mov dx, 3Eh
-.r:     ret
-
-; kbcopy: the keys from SI (in 40h) to the buffer's tail, to kbsave from
-; entry CX on (KBMAX at most); CX = the count, SI = the tail
-kbcopy: push bp
-        mov bp, 64                      ; a guard: a buffer gone wrong
-.l:     cmp si, [1Ch]
-        je .e
-        cmp cx, KBMAX
+.given: cmp bx, 1Eh
+        jne .ext
+        cmp dx, 3Eh
+        je .ptrs
+.ext:   cmp bx, 200h
+        jb .bad
+        mov ax, dx
+        sub ax, bx
+        jb .bad
+        cmp ax, 32
+        jb .bad
+        mov ax, bx
+        or ax, dx
+        test al, 1
+        jnz .bad
+.ptrs:  mov ax, [1Ah]
+        call kbin
+        jc .r
+        mov si, ax
+        mov ax, [1Ch]
+        call kbin
+        jc .r
+        mov di, ax
+        mov cx, di                      ; the keys: (tail - head) / 2,
+        sub cx, si                      ; around the end
         jae .n
-        mov ax, [si]
-        mov di, cx
-        shl di, 1
-        mov [cs:kbsave + di], ax
-        inc cx
-.n:     add si, 2
-        cmp si, dx
-        jb .g
-        mov si, bx
-.g:     dec bp
-        jnz .l
-        mov si, [1Ch]
-.e:     pop bp
+        add cx, dx
+        sub cx, bx
+.n:     shr cx, 1
+        clc
+.r:     ret
+.bad:   stc
+        ret
+
+; kbin: CF unless AX is a key's place in the buffer BX to DX
+kbin:   cmp ax, bx
+        jb .bad
+        cmp ax, dx
+        jae .bad
+        test al, 1
+        jnz .bad
+        clc
+        ret
+.bad:   stc
         ret
 
 ; scroll: ctop such that csel is shown

@@ -344,8 +344,16 @@ request held off while VFD is busy):
   keyboard): `a` and Enter, then the hotkey; Down and Esc in the
   chooser; the program then reads a, Enter and x, and the disk is
   unchanged.
-- **Toggles**: Caps Lock and Insert pressed in the chooser: BDA 417h's
-  toggles as before.
+- **Toggles** (FG LOCKS): Caps, Num and Scroll Lock and Insert
+  pressed in the chooser: BDA 417h's toggles as before; then, the
+  program's again, Caps Lock gives `A`, keypad 8 is Up until Num Lock
+  makes it `8`, Scroll Lock toggles, and after each key the BIOS's
+  record of the lights (497h) agrees with 417h.
+- **A hotkey held**: Alt+V, Alt let go, V's make repeated: no v reaches
+  the program; V alone then does; Alt+V afresh opens the chooser.
+- **The grammar**: every key name with Ctrl (48), any case, any order;
+  refused: `Ctrl++F5`, `+F5`, two keys, `F13`, `F0`, `AA`, Shift twice,
+  no key, Shift alone; after the refusals the hotkey is unchanged.
 - **The program's display**: the chooser with page 1 active (read at
   B9000h), in 40 columns (mode 1), in 50 rows (the 8x8 font): all 32K
   of video memory, the cursor and its shape on the active page, the
@@ -353,11 +361,31 @@ request held off while VFD is busy):
   toggles as before. FG checks the video state and toggles at every
   wait.
 
+The `kbring` boot, the BIOS's keyboard buffer (FG RING makes it another
+while the hotkey is pressed; the extended buffers are in the shell's
+PSP, 80h to FFh, as FG itself is beyond segment 40h's reach):
+
+- **Declined, nothing changed** (every byte of the BIOS data but the
+  timer's, and of the buffer's area): an odd start; a head at the end;
+  an odd head; a tail outside; room for 15 keys; a buffer over the
+  BIOS's data (1Eh to 60h); 480h 0 with 482h not; 33 keys; a buffer in
+  DOS's area (100h). The screen, cursor and video state kept.
+- **Opened, keys kept in order**: the PC's buffer wrapped, empty and
+  full; 40 places holding 32 keys, wrapped.
+- **Teardown** (FG TEAR): keys put in the buffer as the chooser puts
+  the cursor back, as a keyboard TSR would, come after those typed
+  ahead; with 13 typed ahead and 4 put, the last 2 are dropped; no key
+  typed ahead is in the buffer then.
+
 Each was checked against a mutant: the typed-ahead keys not taken out,
 not put back, the toggles not put back, the modifiers matched as a
-subset.
+subset (M6); the buffer's place not checked, more than 32 keys taken,
+the keys given back before the screen, the newest not dropped, the
+hotkey's repeats let through once the modifiers change (the review).
 
-Not tested here: the 83-key fallback (F10) and F11/F12's warning,
+Not tested here: the legacy buffer (480h and 482h both 0: SeaBIOS uses
+them, so it cannot be emulated), physical lights and Insert's toggle
+(SeaBIOS leaves it alone; M8, on hardware); the 83-key fallback (F10) and F11/F12's warning,
 which need a BIOS that reports no enhanced keyboard (M8, on an XT);
 modes 0, 2; 43 rows (EGA).
 

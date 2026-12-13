@@ -874,12 +874,49 @@ M6 (*verified* in QEMU):
 - **Keyboard state**: the keys typed ahead before the hotkey, still in
   the BIOS's buffer, are taken out while the chooser is open (so that
   it reads only keys typed at it; an Enter typed ahead would otherwise
-  choose a disk), and put back after, before any typed after its last
-  key; up to 32. The lock and Insert toggles (BDA 417h bits 4 to 7)
-  pressed in the chooser are put back as they were; the BIOS brings
-  the keyboard's lights into line at its next keyboard call. The
-  shift keys' state is the BIOS's, from the keys' own make and break
-  codes, which all reach it (only the hotkey's make code is taken).
+  choose a disk), and put back after, ahead of any typed since; up to
+  32. This is the chooser's first act, before the screen or cursor is
+  touched, and its last, after both are back: no foreground key is in
+  the buffer while the chooser is on the screen, for a keyboard TSR or
+  an interrupt-driven reader to see.
+  - *The buffer is checked first*, with interrupts off: VFD uses the
+    PC's (40:1Eh to 40:3Eh: BDA 480h and 482h say so, or are both 0 on
+    a BIOS that does not keep them) or one a keyboard enhancer put at
+    40:200h or above (past the BIOS's and DOS's data, 400h to 5FFh),
+    with room for 16 keys at least, its start and end even, and the
+    head and tail inside it, on a key. Anything else (odd, too small,
+    over the BIOS's data, a head or tail outside it or off a key, one
+    of 480h and 482h 0), or more than 32 keys in it: the chooser does
+    not open, and nothing is changed (*verified*: FG RING, every byte of
+    the BIOS data and of the buffer compared). The keys are counted
+    from the head and tail, not walked.
+  - *Putting them back*: the head goes back over the saved keys, so
+    they come before any typed as the chooser closed. If the buffer
+    cannot hold them all, the newest go: those typed since first, then
+    the latest of the saved ones (*verified*: FG TEAR puts keys in the
+    buffer as the chooser closes, as a keyboard TSR would). If the
+    buffer has become one VFD cannot use, it is left alone and the
+    saved keys are lost.
+  - *Toggles*: Caps, Num and Scroll Lock and Insert (BDA 417h bits 4
+    to 7) pressed in the chooser are put back as they were. Only those
+    bits: which keys are held down (418h, 496h) is the keyboard's as it
+    is now, and is not put back. The lights: VFD does not send them;
+    an AT-class BIOS compares 417h with its record of the lights (497h
+    bits 0 to 2) at each INT 16h call and sends the keyboard a command
+    when they differ (IBM's AT BIOS and SeaBIOS do), so they follow at
+    the program's next keyboard call (*verified* on SeaBIOS: after the
+    chooser, 497h agrees with 417h, and Caps, Num and Scroll Lock then
+    toggle and translate keys as before). A BIOS that sends the lights
+    only from INT 9 would show the old lights until the next lock key;
+    an XT has none. Physical lights, and Insert (SeaBIOS does not
+    toggle it), are M8's to check on hardware.
+- **Held keys**: the shift keys' state is the BIOS's, from the keys'
+  own make and break codes, which all reach it (only the hotkey's make
+  code is taken). Once the hotkey's make code is taken, every make of
+  that key is taken until its break, whatever the modifiers do
+  meanwhile: with Alt+V, letting Alt go before V would otherwise let
+  V's repeats type v. A new press needs the modifiers again
+  (*verified*).
 
 ## Minimum CPU and DOS
 

@@ -32,7 +32,7 @@ and M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(11,216 bytes) as a read-only block device with two units:
+(11,328 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -50,7 +50,7 @@ and M8, so it is not yet the tool the issue asks for:
 
     A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
     A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
-    VFD installed, resident 11216 bytes
+    VFD installed, resident 11328 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -102,7 +102,9 @@ Up, Down, PgUp, PgDn, Home and End move; **Enter** changes the disk, and
 the active page and the keyboard's state are put back as they were:
 keys typed before the hotkey wait for the program (the chooser reads
 only keys typed at it), and Caps, Num, Scroll Lock and Insert pressed
-in it are undone. The chooser reads only what `MOUNT` listed
+in it are undone. If the BIOS's keyboard buffer is not one VFD can be
+sure of (design.md, "Keyboard state"), or holds more than 32 keys, the
+chooser does not open and nothing is touched. The chooser reads only what `MOUNT` listed
 and does no disk I/O: Enter records the image, which goes in as
 `INSERT`'s does, at the program's next DOS call, checked then. It opens
 when the program next reads or checks the keyboard, as an installer
@@ -235,9 +237,14 @@ same disk, it checks:
   that does not offer the keyboard intercept;
 - the hotkey (M6): `HOTKEY` showing, refusing and changing it, the old
   one then reaching the program, the new one only with its exact
-  modifiers, a letter; keys typed ahead kept for the program, toggles
-  put back; the chooser on page 1, in 40 columns and 50 rows, with the
-  screen, cursor, video state and toggles kept;
+  modifiers, a letter, a hotkey held while its modifier is let go;
+  every key name; keys typed ahead kept for the program, toggles put
+  back and the lock keys working after; the chooser on page 1, in 40
+  columns and 50 rows, with the screen, cursor, video state and toggles
+  kept; the BIOS's keyboard buffer made odd, too small, misplaced or
+  too full (the chooser declining, nothing changed) or wrapped, full
+  and extended (the keys kept), and keys arriving as the chooser
+  closes coming after those typed ahead;
 - an image on a VFD drive (directly or through `SUBST`) refused; the
   single-drive alias `B:` refused with a file open through it; BPBs with
   a geometry not the format's refused;
