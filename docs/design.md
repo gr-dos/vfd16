@@ -3,10 +3,11 @@
 Status: **accepted** at the end of M1 (PR #2, with D9 to D11,
 "Protecting the image for the life of the mount", "Host coherence" and
 "Direct BIOS access" added in its review), and **implemented through
-M4**: safe read-only access, with the image protected for the life of
+M5**: safe read-only access, with the image protected for the life of
 the mount, on up to two drives, A: and B: included, an unload that
-leaves DOS as it was, and disk changes from inside a running program,
-made at a safe point (D5, D12). Everything marked *verified* was shown on GR-DOS (MS-DOS
+leaves DOS as it was, disk changes from inside a running program, made
+at a safe point (D5, D12), and the directory catalog and text-mode
+chooser that make them. Everything marked *verified* was shown on GR-DOS (MS-DOS
 4.00) by `make test`, in QEMU with no floppy hardware unless stated,
 by `VFD.COM` or by the test helpers and VFDTRACE where stated; "on an
 8086" means the same disk booted in DOSBox-X with `cputype=8086`. The
@@ -20,13 +21,13 @@ rest is analysis, with the milestone that will verify it.
 | D2 | **Actual A:/B:** by replacing a *phantom* floppy drive (A:/B: on IO.SYS's driver with no such drive in the BIOS), automatically. A letter with no drive is added. A real floppy drive only with `--replace`, and not while a file is open on it; anything else never. Two drives at once. `UNLOAD` puts back exactly what was changed. | Verified (M3): phantom A: and B: together, phantom B: beside a real A:, real A: and B: with `--replace`, new D: and E:, F: past LASTDRIVE refused; UNLOAD byte-identical |
 | D3 | **Backing file read through the host drive's own block device driver**, using sector extents computed at the prompt. No INT 21h, INT 25h/26h or INT 13h from inside a DOS request. | Verified (read) |
 | D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (INSERT, the chooser) the image is opened afresh and every MOUNT check is made again, through DOS and the host driver, with a spot check of each extent instead of the whole compare. | Verified (M4) |
-| D5 | **The chooser does no disk I/O.** It only records the image chosen (INT 2Fh AH=D6h AL=1, safe from an interrupt). The image goes in at the next safe point (D12); DOS sees "changed" at its next media check. No request is ever split across images. | Verified (M4, with INSERT and MIDSWAP); the chooser is M5 |
+| D5 | **The chooser does no disk I/O.** It only records the image chosen (INT 2Fh AH=D6h AL=1, safe from an interrupt). The image goes in at the next safe point (D12); DOS sees "changed" at its next media check. No request is ever split across images. | Verified (M4, with INSERT and MIDSWAP; M5, with the chooser, typed at through QEMU's keyboard) |
 | D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (M4: all eight standard formats, 160K to 2.88M, three times over) |
 | D7 | **Writes** (M7): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. A swap is refused while DOS has dirty buffers for the drive. | Analysis |
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Needs 3.10; tested on 4.00 only; verified on an 8086 |
 | D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused; there is no override. | Verified (M2, read-only): with VFD holding an image, delete, FCB delete, rename, truncate, open for writing, attribute changes and COPY's open are refused; without SHARE, MOUNT is refused |
 | D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
-| D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running, no insertion already going in. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. The caller's flags, registers, PSP, extended error and INT 23h/24h are kept. | Verified (M4): each condition, made to hold with an insertion pending, defers it with no file opened or sector read, and it goes in exactly once when none holds; the caller's state is kept around a good insertion and a refused one (VFDX). Assumed, not shown: that these conditions are *enough* on every DOS (that no other DOS-internal state, such as a network redirector or a DOS 5+ UMB link, makes the entry of an idle INT 21h call unsafe), and the safety of AH=0Bh, 30h and the others GR-DOS's programs make there; a busy DOS that never makes an idle INT 21h call never gets the image (the chooser's own hook, M5, will add INT 28h) |
+| D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running, no insertion already going in. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. The caller's flags, registers, PSP, extended error and INT 23h/24h are kept. | Verified (M4): each condition, made to hold with an insertion pending, defers it with no file opened or sector read, and it goes in exactly once when none holds; the caller's state is kept around a good insertion and a refused one (VFDX). Assumed, not shown: that these conditions are *enough* on every DOS (that no other DOS-internal state, such as a network redirector or a DOS 5+ UMB link, makes the entry of an idle INT 21h call unsafe), and the safety of AH=0Bh, 30h and the others GR-DOS's programs make there; a busy DOS that never makes an idle INT 21h call never gets the image. M5 found no need for an INT 28h safe point: a program waiting for a disk makes a DOS call as soon as it goes on (to read it), and at the prompt the image goes in at the first DOS call of the next command |
 | D11 | **Writable mounts only on explicitly supported configurations** (S1 to S5 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after MOUNT's verify), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
 
 ## Context and constraints
@@ -433,12 +434,18 @@ room (`/F:`).
 
 `VFD MOUNT A: C:\IMAGES\KQ4` (directory form) **pre-scans the directory
 at the prompt** with FindFirst/FindNext, which the issue accepts if
-documented. It keeps, per eligible image, the 8.3 name and the size or
-format, for the list. Nothing else: an insertion opens and checks the
-image afresh (below), so no first cluster or directory location is
-kept to go stale, and no extents but those of the image in the drive. A `VFD REFRESH`
-(or a re-mount) rescans. Images added on the host afterwards do not
-appear until then.
+documented (M5, *verified*). It keeps, per eligible image (a file of
+one of the eight standard sizes; hidden and system files and
+subdirectories are not looked at), the 8.3 name and the format, sorted
+by name, 64 at most (more are counted for MOUNT and STATUS to report),
+in 12 bytes each, and the directory's full name. Nothing else: an
+insertion opens and checks the image afresh (below), so no first
+cluster or directory location is kept to go stale, and no extents but
+those of the image in the drive. MOUNT puts the first image in. A `VFD
+REFRESH` (or a re-mount) rescans. Images added on the host afterwards
+do not appear until then. One directory is listed at a time, for the
+drive it was mounted on; a MOUNT of a directory on the other drive
+lists that one instead.
 
 When an image is chosen (D5), it goes in as an **insertion** (M4,
 *verified*), which is how `VFD INSERT` works today:
@@ -753,25 +760,45 @@ drive. Its re-entrancy and safety are then the M2 design question.
 
 ## Chooser and hotkey (M5, M6)
 
-- INT 9 hook: on the configured make code with modifiers, consume it and
-  set *pending*. Nothing else happens in IRQ context. All other keys pass
-  through.
-- The chooser opens at a safe point: from the INT 16h hook when the
-  foreground polls the keyboard (as an installer waiting for "insert
-  disk 2" does), or from INT 28h or the timer when InDOS = 0. Never
-  while VFD's driver or INT 13h is busy (tracked with busy flags). It
-  reads keys through the original INT 16h.
-- Text modes only: check the mode in the BIOS data area. In graphics
-  modes, decline harmlessly (perhaps a beep) without touching video
-  memory.
-- It saves and restores the popup's screen area, the cursor shape and
-  position, the active page and the keyboard flags. It uses the
-  resident catalog only and does no disk I/O (D5).
-- **Default hotkey**: Ctrl+Alt+F12 needs a 101/102-key keyboard, and an
-  83-key XT keyboard has no F11/F12. Recommendation for M6: default to
-  Ctrl+Alt+F12 when the BIOS reports an enhanced keyboard (BDA 0496h
-  bit 4), and to Ctrl+Alt+F10 otherwise, with the key and modifiers
-  configurable. M6 decides after testing on XT and V20 hardware.
+M5 (*verified* in QEMU, typed at through its keyboard):
+
+- **The hotkey** is taken where the BIOS's keyboard interrupt offers
+  each scan code: INT 15h AH=4Fh, on any BIOS that says it calls it
+  (INT 15h AH=C0h, feature byte 1 bit 4: AT and later). VFD answers CF
+  clear for the hotkey's make code with Ctrl and Alt down, so the BIOS
+  drops it, and sets *pending*; nothing else happens in IRQ context.
+  Every other key, the hotkey's release, and the hotkey when no
+  directory is mounted, go on. On an XT, whose BIOS has no such call,
+  INT 9 looks at port 60h before the BIOS does (an XT's keyboard latch
+  keeps the byte). *Verified*: peeking at port 60h in INT 9 is **not**
+  safe on an AT-class controller as QEMU emulates it, where a read takes
+  the byte: an E0-prefixed key (the grey arrows) then reached programs
+  twice. The XT path is not tested (M6/M8, on hardware). A hotkey held
+  down, repeating, opens the chooser once (*verified*, with the key
+  going down again after the chooser closed).
+- **Where it opens**: at the INT 16h hook, when the foreground program
+  reads or checks the keyboard (AH=00h, 01h, 10h, 11h), as an installer
+  waiting for "insert disk 2" does, and as DOS's console does. For a
+  read that waits (AH=00h, 10h), VFD waits itself: it asks the BIOS
+  whether a key is there (AH=01h, 11h), and if not halts until the next
+  interrupt, so that a hotkey pressed while the program is already
+  waiting is seen at once. Not while VFD's driver or INT 13h is busy, an
+  insertion is going in, or a VFD command runs; then at a later INT 16h
+  call. A program that never calls INT 16h never sees the chooser (M6
+  considers the timer).
+- **What it does**: text modes only (BIOS modes 0 to 3, 7, from the
+  BIOS data area); in any other mode it declines without touching video
+  memory (*verified* in mode 4). It saves the 40 x 17 cells under the
+  popup, centred on the active page, and the cursor's position and
+  shape, hides the cursor, and puts all of them back (*verified*: the
+  whole screen and the cursor compared before and after). It runs on its
+  own 512-byte stack, reads keys from the BIOS (the original INT 16h),
+  and does no disk I/O and no DOS call (D5): Enter only records the
+  image (INT 2Fh AL=1). If that is refused (busy) it beeps and stays.
+- **Default hotkey**: Ctrl+Alt+F12 when the BIOS reports an enhanced
+  keyboard (BDA 0496h bit 4), else Ctrl+Alt+F10 (an 83-key XT keyboard
+  has no F11/F12). Making it configurable, and testing on XT and V20
+  hardware, is M6.
 
 ## Minimum CPU and DOS
 

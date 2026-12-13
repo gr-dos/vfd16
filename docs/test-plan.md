@@ -246,17 +246,38 @@ take dirty host buffers DOS did not flush, which the flush before it
 rules out on GR-DOS), and a busy DOS that makes no idle INT 21h call
 for a long time (the insertion waits; M5 adds INT 28h).
 
-### M5: directory chooser
+### M5: directory chooser (in CI now)
 
-- A directory with 0, 1, 2, 64 and 65 images, sorted by name; non-image
-  files skipped; the current disk highlighted.
-- Arrows, PgUp/PgDn, Home/End, Enter and Esc, driven by injected
-  keystrokes: QEMU's `sendkey` through the monitor, after a marker in
-  the step's output.
-- A deterministic "installer" test program: reads disk 1, asks for disk
-  2 and waits in INT 16h, reads disk 2, and checks the contents. The
-  harness injects the hotkey, arrows and Enter.
-- REFRESH after adding an image on the host.
+`tests/grdos.sh`, the `choose` boot. `tests/keys.py` types at QEMU's
+keyboard and reads its text screen through QMP: `sendkey` and
+`input-send-event` (a key going down again, as a held key repeats),
+and `xp` on video memory, after a marker the guest writes to the debug
+port (E9h). `tests/fg.asm` (FG) is the foreground program: it waits for
+a key through INT 16h, as an installer waiting for the next disk does,
+and checks the whole screen, the cursor and its shape afterwards.
+
+- **Catalogs**: a directory with no image (a text file and a file of
+  another size: refused); one with 65 images written in reverse order
+  (64 listed, sorted, "1 more not listed"); one image among other
+  files; two images, then a third added on the host and `REFRESH`.
+- **The list on screen**: the title with drive and directory, the image
+  in the drive marked and selected, 15 lines from the top, the help
+  line; End scrolls to I49–I63.
+- **Keys**: End, Home, Up at the top, Down, PgDn, PgUp, each checked by
+  the line selected on screen and the image that then goes in; Esc
+  changes nothing; the hotkey never reaches the program.
+- **An installer** (FG INST): reads disk 1, waits; the hotkey, Down,
+  Enter; then its own key; it reads disk 2. The screen and cursor are
+  as before.
+- **Graphics mode** (4): the hotkey changes neither video memory nor
+  the mode, and the chooser does not open later.
+- **A held hotkey**: Esc closes the chooser while the hotkey is still
+  down; the key repeating does not open it again (caught by a mutant
+  that drops the guard).
+
+What M5 does not test: the XT path (INT 9 looking at port 60h, on a
+BIOS without INT 15h AH=4Fh); modes 0, 1, 2 and 7, other pages and row
+counts; a program that never calls INT 16h. M6 and M8.
 
 ### M6: hotkey and screen restoration
 

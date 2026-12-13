@@ -1,9 +1,9 @@
 # Memory
 
-## VFD.COM, measured (M4)
+## VFD.COM, measured (M5)
 
-`VFD.COM` stays resident in **6,576 bytes** of conventional memory,
-serving up to two drives. GR-DOS's `MEM /PROGRAM` shows `VFD  0019B0
+`VFD.COM` stays resident in **10,784 bytes** of conventional memory,
+serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  002A20
 Program`, and the CI test checks that line against the size VFD
 reports. It allocates no EMS, XMS or upper memory, frees its
 environment and closes its standard handles before going resident. It
@@ -13,22 +13,28 @@ keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 | Part | Bytes |
 |---|---:|
 | PSP (kept by DOS's terminate-and-stay-resident call; it owns the images' handles) | 256 |
-| Device header, request pointer, saved stack, INT 2Fh, 21h and 13h vectors, InDOS pointer, busy flags, IO.SYS's driver, read state, request header and entry points for the host driver; the checks' work variables; the caller's extended error at a safe point; the pending insertion's full name (128); the count of insertions; up to three handles DOS would not close, kept until it does | 316 |
+| Device header, request pointer, saved stack, INT 2Fh, 21h, 13h, 9, 16h and 15h vectors, InDOS pointer, busy flags, IO.SYS's driver, read state, request header and entry points for the host driver; the checks' work variables; the caller's extended error at a safe point; the pending insertion's full name (128); the count of insertions; up to three handles DOS would not close, kept until it does | 328 |
 | Per drive (× 2): 64 extents × 6 | 768 |
 | Per drive: the image's full path | 256 |
 | Per drive: BPB, host DPB pointer, image handle, flags, pending insertion, reason refused | 96 |
 | Per drive: what attaching replaced, for UNLOAD: CDS entry, old DPB, chain link, NUMIO, order | 200 |
 | Per drive: its DPB | 80 |
 | Code: INT 2Fh (insert, cancel, query), INT 13h, the INT 21h safe point and insertion (with the SHARE check and the handles kept), strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 1,656 |
+| Code: the hotkey (INT 15h, INT 9), INT 16h, the chooser (drawing, keys, the screen saved and put back) | 1,287 |
 | Code: the checks MOUNT and insertion share (SFT, BPB, FAT chain and copies, spot check) | 1,198 |
 | The standard formats, as BPBs | 210 |
 | Sector buffers: the first FAT and the boot sector; the other FATs and the spot check | 1,024 |
+| The catalog: 64 images × 12 (name, format); the directory (68); the chooser's state, the path it builds (82), a line, the format names | 1,031 |
+| The screen under the chooser (40 × 17 cells × 2) | 1,360 |
+| The chooser's stack (interrupts nest on it while it waits for a key) | 512 |
 | Stack (the driver's, and the safe point's: they never run at once) | 512 |
-| Jump to the transient part, alignment, rounding to a paragraph | 4 |
-| **Total** | **6,576** |
+| Jump to the transient part, alignment, rounding to a paragraph | 10 |
+| **Total** | **10,784** |
 
 M1's prototype took 2,112 bytes, M2's one-drive VFD 2,160, and M3's
-two-drive VFD 3,040. M4 adds 3,536: the checks, moved from the
+two-drive VFD 3,040, M4's 6,576. M5 adds 4,208 for the chooser:
+its code, the catalog, the screen it covers and a stack of its own. M4
+added 3,536: the checks, moved from the
 transient part so that the safe point can run them, the safe point
 itself, and two sector buffers. The FAT copies are compared exactly,
 entry by entry, for every cluster of the image's chain: the first
@@ -56,14 +62,13 @@ the text-mode chooser:
 | Insertion: the safe point, and MOUNT's checks moved from the transient part (D4, D12) | 1,850 | measured in M4: 1,198 of checks, about 450 of safe point, insertion and SHARE check, 210 of format table |
 | Sector buffers for the checks | 1,024 | measured: exact FAT-copy and spot-check compares |
 | Per drive: 64 extents, BPB, flags, name | 2 × 450 | the inserted image only; the rest are not resolved |
-| Catalog: 64 × (8.3 name 11, size/format 1) | 768 | `/N:` to change; an insertion needs only the name (M4) |
-| Catalog directory path | 80 | |
-| Keyboard (INT 9, INT 16h), INT 28h/timer hooks, safety checks | 350 | |
-| Chooser: drawing, navigation, mode and cursor state | 1,200 | |
-| Screen save under the popup (40 × 20 cells × 2) | 1,600 | smaller with a smaller window; the program can't be asked to redraw, so it must be saved |
-| Restore information (CDS, DPB link, NUMIO, vectors) | 2 × 100 + 32 | |
-| Stack | 512 | |
-| **Total** | **≈ 9.6 KB** | likely 7–11 KB depending on catalog and window size (M4 revised this up from 8.2 KB: the insertion checks cost more than estimated, and compare exactly; the catalog costs less) |
+| Catalog: 64 × (8.3 name 11, format 1) | 768 | measured (M5); an insertion needs only the name (M4) |
+| Catalog directory path, the path built from it, the chooser's state | 263 | measured (M5) |
+| Keyboard (INT 15h/INT 9, INT 16h), chooser: drawing, navigation, mode and cursor | 1,287 | measured (M5); M6's configurable hotkey adds a little |
+| Screen save under the popup (40 × 17 cells × 2) | 1,360 | measured (M5); the program can't be asked to redraw, so it must be saved |
+| Restore information (CDS, DPB link, NUMIO, vectors) | 2 × 100 + 44 | |
+| Stacks: the driver's and safe point's, and the chooser's | 1,024 | measured (M5): the chooser waits for keys with interrupts nesting on its stack, while the driver may be called |
+| **Total** | **≈ 11 KB** | M5 measures 10,784 with everything but writes; M4 had revised the estimate from 8.2 KB to 9.6 KB (the checks cost more), and M5 to 11 KB (a stack of the chooser's own, and the saved screen kept whole) |
 
 Outside VFD: **SHARE** is required (D9), and takes 6,304 bytes on
 GR-DOS. Each mounted image holds one SFT entry
