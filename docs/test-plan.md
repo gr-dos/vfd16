@@ -246,17 +246,86 @@ take dirty host buffers DOS did not flush, which the flush before it
 rules out on GR-DOS), and a busy DOS that makes no idle INT 21h call
 for a long time (the insertion waits; M5 adds INT 28h).
 
-### M5: directory chooser
+### M5: directory chooser (in CI now)
 
-- A directory with 0, 1, 2, 64 and 65 images, sorted by name; non-image
-  files skipped; the current disk highlighted.
-- Arrows, PgUp/PgDn, Home/End, Enter and Esc, driven by injected
-  keystrokes: QEMU's `sendkey` through the monitor, after a marker in
-  the step's output.
-- A deterministic "installer" test program: reads disk 1, asks for disk
-  2 and waits in INT 16h, reads disk 2, and checks the contents. The
-  harness injects the hotkey, arrows and Enter.
-- REFRESH after adding an image on the host.
+`tests/grdos.sh`, the `choose` boot. `tests/keys.py` types at QEMU's
+keyboard and reads its text screen through QMP: `sendkey` and
+`input-send-event` (a key going down again, as a held key repeats),
+and `xp` on video memory, after a marker the guest writes to the debug
+port (E9h). `tests/fg.asm` (FG) is the foreground program: it waits for
+a key through INT 16h, as an installer waiting for the next disk does,
+and checks the whole screen, the cursor and its shape afterwards.
+
+- **Catalogs**: a directory with no image (a text file and a file of
+  another size: refused); one with 65 images written in reverse order
+  (64 listed, sorted, "1 more not listed"); one image among other
+  files; two images, then a third added on the host and `REFRESH`.
+- **The list on screen**: the title with drive and directory, the image
+  in the drive marked and selected, 15 lines from the top, the help
+  line; End scrolls to I49–I63.
+- **Keys**: End, Home, Up at the top, Down, PgDn, PgUp, each checked by
+  the line selected on screen and the image that then goes in; Esc
+  changes nothing; the hotkey never reaches the program.
+- **An installer** (FG INST): reads disk 1, waits; the hotkey, Down,
+  Enter; then its own key; it reads disk 2. The screen and cursor are
+  as before.
+- **Graphics mode** (4): the hotkey changes neither video memory nor
+  the mode, and the chooser does not open later.
+- **A held hotkey**: Esc closes the chooser while the hotkey is still
+  down; the key repeating does not open it again (caught by a mutant
+  that drops the guard).
+- **Transparency** (`tests/kbspy.asm`, KBSPY, a keyboard TSR loaded
+  beneath VFD): at every INT 9, 15h and 16h call VFD passes on, the
+  live flags are those the INT pushed; an unused INT 15h function
+  (AH=E9h) called with every arithmetic flag and DF set, and with none,
+  arrives with those flags and its registers; the scan codes the BIOS
+  offers at AH=4Fh. First with VFD not loaded (the check itself), then
+  after the chooser's sessions.
+- **Keys read through VFD** (FG KEYS): eight keys, the grey Up, F12 and
+  keypad Enter among them, read with AH=10h and 00h, with known
+  registers and flags: the same values, registers and returned flags
+  with VFD not loaded, loaded with no catalog, with one, and with no
+  hotkey.
+- **Screens the chooser does not fit** (FG NARROW, SHORT, OFFSET,
+  PAGE: the BIOS data area made to say 39 columns, 16 rows, a page
+  starting at 7062h, page 8, while FG waits): the hotkey changes no byte
+  of the 32K of video memory, nor the cursor. FG BDA sets any BIOS
+  data while it waits: with no EGA state (BDA 487h 0), a CGA's page 3
+  (3000h, the last in its 16K) and, in a real mode 7, an MDA's page 0
+  open the chooser there (read at B000h and BB000h); a CGA's page 4, an
+  MDA's page 1, a page size (44Ch) too small, and a page start that is
+  not page × size are refused, with all of video memory and the cursor
+  kept.
+- **A request held off** (KBSPY HOLD: a key wait from inside an INT
+  13h call, beneath VFD's hook, so that VFD's INT 13h count holds the
+  chooser off): the hotkey pressed meanwhile does not open it; VFD's
+  wait asks the BIOS about once a tick (at most 3 a tick, plus 20),
+  not continually; the key typed is read; once out, the next wait
+  opens the chooser.
+- **A lowercase name**: an image put in through INT 2Fh as
+  `c:\cat2\d2.img` is marked and selected.
+- **Directories that cannot be read**: REFRESH of a removed directory;
+  REFRESH with FindFirst failing (access denied, injected by KBSPY) and
+  with the third FindNext failing (general failure); MOUNT of a
+  directory with FindNext failing. Each says why, with status 2, and
+  the catalog and the drive stay as they were.
+- **No hotkey**: KBSPY makes INT 15h AH=C0h say that INT 9 does not
+  call AH=4Fh (SeaBIOS's model byte is an AT's): MOUNT says "no
+  hotkey", Ctrl+Alt+F12 reaches the program, and keys read as without
+  VFD.
+
+Each of these was checked against VFD with the fix taken out (a
+mutant): flags changed in INT 15h and in INT 9, each bound of the
+screen dropped (columns, rows, page, the segment's end, the page size,
+the page start, the CGA's 16K, the MDA's 4K), names compared exactly,
+a REFRESH error ignored, the port 60h path used on any machine, a
+held-off request keeping the wait awake.
+
+What M5 does not test: the XT path (INT 9 looking at port 60h, on an
+IBM PC or XT); modes 0, 1, 2 and 7, other pages and row counts drawn;
+a key arriving between VFD's check and its halt (the window is closed
+by construction, not shown); a program that never calls INT 16h. M6
+and M8.
 
 ### M6: hotkey and screen restoration
 

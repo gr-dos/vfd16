@@ -1,4 +1,4 @@
-; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M4: read-only)
+; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M5: read-only)
 ;
 ; A resident, read-only virtual floppy drive for real-mode DOS, backed by
 ; a raw floppy image file on a local FAT12/FAT16 hard disk (see
@@ -38,7 +38,7 @@
 ;     make the next media check answer "changed", so DOS drops its
 ;     buffers and asks for the new BPB, which may be of another format.
 ;
-;   * Changing disks from inside a running program (M4, for M5's
+;   * Changing disks from inside a running program (M4, for the
 ;     chooser): INSERT, or INT 2Fh AL=1 from anywhere, only records the
 ;     image.  It goes in at the next safe point, the entry of an INT 21h
 ;     call made while DOS is idle, where the resident copy opens and
@@ -46,14 +46,20 @@
 ;     own calls and never inside a request.  A refused image leaves the
 ;     drive empty, with the reason in STATUS.
 ;
-; Writes are refused with "write protect".  There is no hotkey and no
-; chooser: those are later milestones.  Needs DOS 3.10 or later (the CDS) and SHARE; tested on
-; GR-DOS (MS-DOS 4.00).
+;   * The chooser (M5): MOUNT of a directory lists its images, at the
+;     prompt.  Ctrl+Alt+F12 (F10 without an enhanced keyboard), taken
+;     from the BIOS's keyboard interrupt (INT 15h AH=4Fh, or INT 9 on an
+;     XT), opens a popup over the running text-mode program at its next
+;     keyboard call (INT 16h); Enter asks for the image chosen, as
+;     INSERT does.  It does no disk I/O, and puts the screen back.
+;
+; Writes are refused with "write protect".  Needs DOS 3.10 or later (the
+; CDS) and SHARE; tested on GR-DOS (MS-DOS 4.00).
 ;
 ; Build: nasm -f bin -DVERSION='"0.01"' -o vfd.com vfd.asm
 ;
-; Usage: VFD MOUNT d: image [--replace] | VFD INSERT d: image |
-;        VFD EJECT d: | VFD STATUS | VFD UNLOAD | VFD --help
+; Usage: VFD MOUNT d: image|directory [--replace] | VFD INSERT d: image |
+;        VFD REFRESH | VFD EJECT d: | VFD STATUS | VFD UNLOAD | VFD --help
 ;
 ; Every message goes to standard output, so that the tests can check it.
 ; Exit status: 0 done, 1 bad usage, 2 the operation failed.
@@ -68,6 +74,11 @@
 MAXEXT  equ 64                  ; most extents an image may have
 NSLOT   equ 2                   ; drives VFD serves
 MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
+MAXCAT  equ 64                  ; most images the chooser lists
+CATDIRSZ equ 68                 ; the directory's full name, and its 0
+CROWS   equ 15                  ; the chooser's list lines
+CWID    equ 40                  ; and its width, frame included
+CHGT    equ CROWS + 2           ; and height
 
 ; One drive VFD serves, a "slot": first what MOUNT sets (S.mounted up to
 ; S.mend: a MOUNT on a resident VFD copies just that into the slot, with
@@ -146,6 +157,9 @@ reqptr:   dd 0                  ; DOS's request header
 old2f:    dd 0
 old21:    dd 0
 old13:    dd 0
+old9:     dd 0
+old16:    dd 0
+old15:    dd 0
 indos:    dd 0                  ; DOS's InDOS flag (the critical error
                                 ; flag is the byte before it, DOS 3.1+)
 work:     db 0                  ; 1: an insertion is pending
@@ -206,6 +220,42 @@ sv24:     dd 0
 dpl:      times 11 dw 0         ; the caller's extended error (5D0Ah)
 
 slots:    times NSLOT * S_size db 0
+
+; the chooser (M5): the catalog MOUNT of a directory made, at the prompt
+; (design.md, "Directory catalog"), and the popup's state
+hotscan:  db 58h                ; the hotkey with Ctrl+Alt: F12 (58h), or
+                                ; F10 (44h) with no enhanced keyboard
+kbmode:   db 0                  ; where the hotkey is taken: 1 at INT 15h
+                                ; AH=4Fh (the BIOS says it calls it: AT
+                                ; and later), 2 at INT 9 (an IBM PC or
+                                ; XT by its model byte, whose keyboard
+                                ; latch can be read twice), 0 nowhere:
+                                ; no hotkey
+popreq:   db 0                  ; 1: the hotkey was pressed
+hotdown:  db 0                  ; 1: and is still down
+inchoose: db 0                  ; 1: the chooser is open
+catslot:  dw 0                  ; the slot the catalog is for (0: none)
+catn:     db 0                  ; images listed
+catmore:  dw 0                  ; and found past MAXCAT, not listed
+catdir:   times CATDIRSZ db 0   ; the directory's full name
+catalog:  times MAXCAT * 12 db 0  ; each: FCB-style name (11), format
+csel:     db 0                  ; the line selected
+bpi:      db 0                  ; build_path's entry
+ctop:     db 0                  ; the first line shown
+ccur:     db 0                  ; the image in the drive (FFh: none)
+cfr:      db 0                  ; the frame's attribute
+vseg:     dw 0                  ; video memory
+vcols:    dw 0                  ; columns
+vstart:   dw 0                  ; the page's start in video memory
+vorig:    dw 0                  ; the popup's top left, in it
+vpage:    db 0, 0
+curpos:   dw 0                  ; the cursor's position and shape
+curshape: dw 0
+chss:     dw 0                  ; the caller's stack
+chsp:     dw 0
+chpath:   times CATDIRSZ + 14 db 0  ; the image chosen: catdir\NAME.EXT
+lbuf:     times CWID db 0         ; a line being drawn
+sizes:    db ' 160K', ' 180K', ' 320K', ' 360K', ' 720K', ' 1.2M', '1.44M', '2.88M'
 
 ; ----------------------------------------------------------------------
 ; INT 2Fh, AH=MPX_ID.  Every call returns with the caller's flags (IRET);
@@ -348,6 +398,680 @@ int13:  pushf
         dec byte [cs:busy13]
         popf
         retf 2
+
+; ----------------------------------------------------------------------
+; The hotkey (Ctrl+Alt+F12, or F10), while there is a catalog, is taken
+; from the keyboard and recorded (popreq); nothing else is done there.
+; Every other key goes on to the BIOS, the hotkey too when there is no
+; catalog.  Where the BIOS's INT 9 offers each scan code to INT 15h
+; AH=4Fh (it says so: AT and later), it is taken there: the BIOS has
+; read the keyboard, and is told to drop the key (CF clear).  On an IBM
+; PC or XT (its model byte), whose BIOS does not, INT 9 looks at the
+; scan code first (port 60h, which an XT's keyboard latch keeps for the
+; BIOS to read again; not so an AT's controller, where a read takes
+; the byte).  On anything else there is no hotkey (kbmode 0).  Whatever
+; is passed on gets the caller's registers and flags, as they came.
+
+int15:  pushf
+        cmp ah, 4Fh
+        jne .chain
+        cmp byte [cs:kbmode], 1
+        jne .chain
+        call ishot
+        jne .chain
+        popf
+        push bp
+        mov bp, sp
+        and byte [bp + 6], 0FEh         ; CF clear: the BIOS drops it
+        pop bp                          ; (the only flag changed)
+        iret
+.chain: popf
+        jmp far [cs:old15]
+
+int9:   pushf
+        cmp byte [cs:kbmode], 2
+        jne .chain
+        push ax
+        in al, 60h
+        call ishot
+        jne .pchain
+        in al, 61h                      ; taken: acknowledge it to the
+        mov ah, al                      ; keyboard, the XT's way, and
+        or al, 80h                      ; end the interrupt
+        out 61h, al
+        mov al, ah
+        out 61h, al
+        mov al, 20h
+        out 20h, al
+        pop ax
+        popf
+        iret
+.pchain:
+        pop ax
+.chain: popf
+        jmp far [cs:old9]
+
+; ishot: is scan code AL the hotkey, with Ctrl and Alt down and a
+; catalog to choose from?  ZF if so: the key is taken, and the chooser
+; asked for (popreq), unless it is the key held down repeating.  Its
+; release goes on to the BIOS, which ignores it.
+ishot:  push ax
+        mov ah, [cs:hotscan]
+        or ah, 80h
+        cmp al, ah
+        jne .make
+        mov byte [cs:hotdown], 0        ; released
+        jmp .not
+.make:  cmp al, [cs:hotscan]
+        jne .not
+        push ds
+        xor ax, ax
+        mov ds, ax
+        mov al, [417h]                  ; the shift flags: Ctrl and Alt
+        pop ds
+        and al, 0Ch
+        cmp al, 0Ch
+        jne .not
+        cmp word [cs:catslot], 0
+        je .not
+        cmp byte [cs:hotdown], 0        ; repeating: taken, no more
+        jne .hot
+        mov byte [cs:hotdown], 1
+        mov byte [cs:popreq], 1
+.hot:   pop ax
+        cmp al, al                      ; ZF
+        ret
+.not:   pop ax
+        or sp, sp                       ; ZF clear (SP is never 0)
+        ret
+
+; ----------------------------------------------------------------------
+; INT 16h: where the chooser opens.  A program waiting for a key (AH=00h
+; or 10h, as an installer asking for the next disk does) waits here, so
+; that the hotkey is seen at once: the BIOS is asked whether a key is
+; there (AH=01h, 11h), and if not the CPU halts until the next interrupt.
+; At every read or check of the keyboard, a hotkey pressed opens the
+; chooser (trychoose).  The BIOS gets the caller's registers and flags.
+; With no catalog every call goes straight to the BIOS.
+
+int16:  pushf
+        cmp word [cs:catslot], 0
+        je .chain
+        cmp ah, 00h
+        je .wait
+        cmp ah, 10h
+        je .wait
+        cmp ah, 01h
+        je .peek
+        cmp ah, 11h
+        je .peek
+.chain: popf
+        jmp far [cs:old16]
+.peek:  call trychoose
+        jmp .chain
+.wait:  call trychoose
+        push ax
+        inc ah                          ; 01h, 11h: a key there?
+        pushf
+        call far [cs:old16]
+        pop ax
+        jnz .chain                      ; yes: the BIOS reads it
+        cli                             ; none: but did one come since
+        push ds                         ; the BIOS looked (its buffer's
+        push ax                         ; head and tail), or the hotkey?
+        xor ax, ax
+        mov ds, ax
+        mov ax, [41Ah]
+        cmp ax, [41Ch]
+        pop ax
+        pop ds
+        jne .wait
+        call chooseok                   ; the chooser could open now?
+        je .wait                        ; (a request held off by
+                                        ; something busy waits, asleep:
+                                        ; each interrupt wakes the loop
+                                        ; to look again)
+        sti                             ; interrupts on only as HLT runs:
+        hlt                             ; one now wakes it
+        jmp .wait
+
+; trychoose: open the chooser if the hotkey was pressed and VFD is not
+; busy: no request being served, no BIOS disk call, no insertion going
+; in, no VFD command running, the chooser not already open; else later.
+; It does no disk I/O and calls no DOS (D5), so DOS may be busy.  On its
+; own stack; every register kept.
+trychoose:
+        call chooseok
+        jne .r
+        pushf
+        cli
+        mov byte [cs:inchoose], 1
+        mov byte [cs:popreq], 0
+        mov [cs:chss], ss
+        mov [cs:chsp], sp
+        push cs
+        pop ss
+        mov sp, chstacktop
+        sti
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        push cs
+        pop ds
+        cld
+        call chooser
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        cli
+        mov ss, [cs:chss]
+        mov sp, [cs:chsp]
+        mov byte [cs:popreq], 0         ; the hotkey again inside: no
+        mov byte [cs:inchoose], 0
+        popf
+.r:     ret
+
+; chooseok: ZF if the hotkey was pressed and nothing stands in the way
+; of the chooser opening now (trychoose's conditions); else ZF clear.
+; Registers kept.
+chooseok:
+        cmp byte [cs:popreq], 0
+        je .no
+        push ax
+        mov al, [cs:inchoose]
+        or al, [cs:drvbusy]
+        or al, [cs:busy13]
+        or al, [cs:inwork]
+        or al, [cs:cliact]
+        pop ax
+        ret
+.no:    or sp, sp                       ; ZF clear (SP is never 0)
+        ret
+
+; chooser: the popup.  Text modes only (0 to 3, and 7), on a screen
+; and page it fits in: else nothing is touched.  The area under it, the cursor's position and
+; shape are saved and put back.  Keys come from the BIOS (old16): Up,
+; Down, PgUp, PgDn, Home, End move; Enter asks for the image (INT 2Fh
+; AL=1: recorded, in at the next safe point) and closes; Esc closes.
+chooser:
+        xor ax, ax
+        mov es, ax
+        mov al, [es:449h]               ; the video mode
+        mov bx, 0B800h
+        mov cl, 1Fh                     ; white on blue
+        cmp al, 3
+        jbe .text
+        mov bx, 0B000h
+        mov cl, 07h
+        cmp al, 7
+        je .text
+.no:    ret                             ; graphics: declined
+.text:  mov [vseg], bx
+        mov [cfr], cl
+        mov al, [es:462h]               ; the page: one of 8
+        cmp al, 8
+        jae .no
+        mov [vpage], al
+        mov ax, [es:44Ah]               ; columns: CWID at least
+        cmp ax, CWID
+        jb .no
+        mov [vcols], ax
+        mov cl, 25                      ; rows: 25 on a BIOS that does not
+        cmp byte [es:487h], 0           ; keep them (no EGA's state: a
+        je .rows                        ; CGA's or MDA's), else the BIOS's
+        mov cl, [es:484h]               ; (rows - 1)
+        inc cl
+        jz .no
+.rows:  cmp cl, CHGT                    ; CHGT at least (CL kept below)
+        jb .no
+        mov al, cl                      ; the screen's bytes: within the
+        xor ah, ah                      ; page size the BIOS keeps (BDA
+        mul word [vcols]                ; 44Ch)
+        test dx, dx
+        jnz .no
+        shl ax, 1
+        jc .no
+        mov bx, [es:44Ch]
+        cmp ax, bx
+        ja .no
+        mov al, [vpage]                 ; the page starts where the BIOS
+        xor ah, ah                      ; puts it (page x size, BDA 44Eh),
+        mul bx                          ; even, and ends inside the
+        test dx, dx                     ; adapter's memory: 32K on an EGA
+        jnz .no                         ; or later (BDA 487h), else 16K
+        cmp ax, [es:44Eh]               ; (CGA, B800h) or 4K (MDA, B000h)
+        jne .no
+        test al, 1
+        jnz .no
+        mov [vstart], ax
+        add ax, bx
+        jc .no
+        mov dx, 8000h
+        cmp byte [es:487h], 0
+        jne .lim
+        mov dx, 4000h
+        cmp word [vseg], 0B800h
+        je .lim
+        mov dx, 1000h
+.lim:   cmp ax, dx
+        ja .no
+        sub cl, CHGT                    ; the popup's top left: centred
+        shr cl, 1
+        mov al, cl
+        xor ah, ah
+        mul word [vcols]
+        mov bx, [vcols]
+        sub bx, CWID
+        shr bx, 1
+        add ax, bx
+        shl ax, 1
+        add ax, [vstart]
+        mov [vorig], ax
+        mov ah, 3                       ; the cursor, then hidden
+        mov bh, [vpage]
+        int 10h
+        mov [curpos], dx
+        mov [curshape], cx
+        mov ah, 1
+        mov cx, 2000h
+        int 10h
+        call area_save
+        call find_current
+        mov al, [ccur]
+        cmp al, [catn]
+        jb .sel
+        xor al, al
+.sel:   mov [csel], al
+        mov byte [ctop], 0
+.loop:  call scroll
+        call draw
+        xor ah, ah                      ; a key
+        pushf
+        call far [cs:old16]
+        cmp ah, 01h                     ; Esc (any shift: AH)
+        je .done
+        cmp ah, 1Ch                     ; Enter
+        je .enter
+        cmp ah, 0E0h                    ; keypad Enter (AH=10h's way)
+        je .kpe
+        mov bl, [csel]
+        mov bh, [catn]
+        dec bh                          ; the last line (FFh: none)
+        cmp ah, 48h
+        je .up
+        cmp ah, 50h
+        je .down
+        cmp ah, 49h
+        je .pgup
+        cmp ah, 51h
+        je .pgdn
+        cmp ah, 47h
+        je .home
+        cmp ah, 4Fh
+        je .end
+        jmp .loop
+.kpe:   cmp al, 0Dh
+        je .enter
+        jmp .loop
+.up:    sub bl, 1
+        jnc .set
+.home:  xor bl, bl
+        jmp .set
+.down:  cmp bl, bh
+        jge .loop
+        inc bl
+        jmp .set
+.pgup:  sub bl, CROWS
+        jnc .set
+        xor bl, bl
+        jmp .set
+.pgdn:  cmp bh, 0FFh
+        je .loop
+        add bl, CROWS
+        cmp bl, bh
+        jbe .set
+.end:   mov bl, bh
+        cmp bl, 0FFh
+        je .loop
+.set:   mov [csel], bl
+        jmp .loop
+.enter: cmp byte [catn], 0
+        je .loop
+        mov al, [csel]
+        call build_path
+        mov bx, [catslot]
+        mov bl, [bx + S.drive]
+        mov si, chpath
+        mov ax, MPX_ID << 8 | 1
+        int 2Fh
+        test al, al
+        jz .done
+        mov ax, 0E07h                   ; refused (busy): a beep, and
+        mov bh, [vpage]                 ; the chooser stays
+        int 10h
+        jmp .loop
+.done:  call area_restore
+        mov ah, 1
+        mov cx, [curshape]
+        int 10h
+        mov ah, 2
+        mov bh, [vpage]
+        mov dx, [curpos]
+        int 10h
+        ret
+
+; scroll: ctop such that csel is shown
+scroll: mov al, [csel]
+        cmp al, [ctop]
+        jae .below
+        mov [ctop], al
+        ret
+.below: sub al, CROWS - 1
+        jbe .r
+        cmp al, [ctop]
+        jbe .r
+        mov [ctop], al
+.r:     ret
+
+; build_path: chpath = catdir\ and entry AL's name, NAME.EXT
+build_path:
+        mov [bpi], al
+        push ds
+        pop es
+        mov di, chpath
+        mov si, catdir
+.dir:   lodsb
+        stosb
+        test al, al
+        jnz .dir
+        dec di
+        cmp byte [di - 1], '\'
+        je .name
+        mov al, '\'
+        stosb
+.name:  mov al, [bpi]
+        call entry_si
+        mov cx, 8
+.n:     lodsb
+        cmp al, ' '
+        je .ext
+        stosb
+        loop .n
+.ext:   mov al, [bpi]
+        call entry_si
+        add si, 8
+        cmp byte [si], ' '
+        je .end
+        mov al, '.'
+        stosb
+        mov cx, 3
+.e:     lodsb
+        cmp al, ' '
+        je .end
+        stosb
+        loop .e
+.end:   mov byte [di], 0
+        ret
+
+; entry_si: SI = the catalog entry csel... AL keeps its number
+entry_si:
+        push ax
+        mov ah, 12
+        mul ah
+        add ax, catalog
+        mov si, ax
+        pop ax
+        ret
+
+; find_current: ccur = the entry whose full name is the image in the
+; catalog's drive, or FFh
+find_current:
+        mov byte [ccur], 0FFh
+        mov bx, [catslot]
+        cmp byte [bx + S.mounted], 0
+        je .r
+        xor al, al
+.l:     cmp al, [catn]
+        jae .r
+        push ax
+        call build_path
+        mov si, chpath
+        mov bx, [catslot]
+        lea di, [bx + S.imgpath]
+.c:     mov ah, [si]                    ; as DOS compares names: a-z
+        call upper_ah                   ; as A-Z (the name the insertion
+        mov dl, ah                      ; call was given is kept as it
+        mov ah, [di]                    ; came)
+        call upper_ah
+        cmp ah, dl
+        jne .no
+        inc si
+        inc di
+        test ah, ah
+        jnz .c
+        pop ax
+        mov [ccur], al
+        ret
+.no:    pop ax
+        inc al
+        jmp .l
+.r:     ret
+
+upper_ah:
+        cmp ah, 'a'
+        jb .r
+        cmp ah, 'z'
+        ja .r
+        sub ah, 20h
+.r:     ret
+
+; area_save, area_restore: the screen under the popup, to and from chbuf
+area_save:
+        push ds
+        mov si, [vorig]
+        mov di, chbuf
+        push ds
+        pop es
+        mov dx, [vcols]
+        mov ds, [vseg]
+        mov bx, CHGT
+.l:     push si
+        mov cx, CWID
+        rep movsw
+        pop si
+        add si, dx
+        add si, dx
+        dec bx
+        jnz .l
+        pop ds
+        ret
+area_restore:
+        mov di, [vorig]
+        mov si, chbuf
+        mov dx, [vcols]
+        mov es, [vseg]
+        mov bx, CHGT
+.l:     push di
+        mov cx, CWID
+        rep movsw
+        pop di
+        add di, dx
+        add di, dx
+        dec bx
+        jnz .l
+        ret
+
+; draw: the frame, the title, the list and the help line
+draw:   mov di, lbuf                    ; the top: the drive and directory
+        mov al, 0C9h
+        mov ah, 0BBh
+        call frameline
+        mov di, lbuf + 2
+        mov si, m_ctitle
+        call lcopy
+        mov bx, [catslot]
+        mov al, [bx + S.drive]
+        add al, 'A'
+        stosb
+        mov al, ':'
+        stosb
+        mov al, ' '
+        stosb
+        mov si, catdir                  ; as much as fits, from its end
+        call strlen_si
+        cmp cx, CWID - 13
+        jbe .dir
+        add si, cx
+        sub si, CWID - 16
+        mov ax, '..'
+        stosw
+        stosb
+.dir:   call lcopy
+        mov al, ' '
+        stosb
+        xor dl, dl
+        mov ah, [cfr]
+        call putline
+        mov dl, 1                       ; the list
+.row:   push dx
+        push ds
+        pop es
+        mov di, lbuf
+        mov cx, CWID
+        mov al, ' '
+        rep stosb
+        mov byte [lbuf], 0BAh
+        mov byte [lbuf + CWID - 1], 0BAh
+        mov al, dl
+        dec al
+        add al, [ctop]
+        mov ah, [cfr]
+        cmp byte [catn], 0
+        jne .some
+        cmp dl, 1
+        jne .out
+        mov si, m_cnone
+        mov di, lbuf + 3
+        call lcopy
+        jmp .out
+.some:  cmp al, [catn]
+        jae .out
+        cmp al, [csel]
+        jne .mark
+        mov ah, 70h                     ; the line selected
+.mark:  push ax
+        cmp al, [ccur]
+        jne .nm
+        mov byte [lbuf + 2], '*'        ; the image in the drive
+.nm:    call entry_si
+        mov di, lbuf + 4
+        mov cx, 8
+        rep movsb
+        mov byte [di], ' '
+        inc di
+        movsw
+        movsb
+        lodsb                           ; its size
+        mov ah, 5
+        mul ah
+        mov si, ax
+        add si, sizes
+        mov di, lbuf + 19
+        mov cx, 5
+        rep movsb
+        pop ax
+.out:   pop dx
+        push dx
+        call putline
+        pop dx
+        inc dl
+        cmp dl, CROWS + 1
+        jb .row
+        mov di, lbuf                    ; the bottom: the mode and keys
+        mov al, 0C8h
+        mov ah, 0BCh
+        call frameline
+        mov di, lbuf + 2
+        mov si, m_chelp
+        call lcopy
+        mov dl, CHGT - 1
+        mov ah, [cfr]
+        jmp putline
+
+; frameline: lbuf = AL, CWID - 2 double lines, AH
+frameline:
+        push ax
+        push ds
+        pop es
+        stosb
+        mov cx, CWID - 2
+        mov al, 0CDh
+        rep stosb
+        pop ax
+        mov al, ah
+        stosb
+        ret
+
+; lcopy: the ASCIIZ string at SI to DI (no 0); strlen_si: CX = its length
+lcopy:  push ds
+        pop es
+.l:     lodsb
+        test al, al
+        jz .r
+        stosb
+        jmp .l
+.r:     ret
+strlen_si:
+        push si
+        xor cx, cx
+.l:     lodsb
+        test al, al
+        jz .r
+        inc cx
+        jmp .l
+.r:     pop si
+        ret
+
+; putline: lbuf to the popup's line DL, its inside in attribute AH,
+; its frame in cfr
+putline:
+        mov bh, ah
+        mov al, dl
+        xor ah, ah
+        mul word [vcols]
+        shl ax, 1
+        add ax, [vorig]
+        mov di, ax
+        mov es, [vseg]
+        mov si, lbuf
+        mov ah, [cfr]
+        lodsb
+        stosw
+        mov ah, bh
+        mov cx, CWID - 2
+.l:     lodsb
+        stosw
+        loop .l
+        mov ah, [cfr]
+        lodsb
+        stosw
+        ret
+
+m_ctitle: db ' VFD ', 0
+m_cnone:  db 'no images', 0
+m_chelp:  db ' read-only ', 0CDh, ' ', 18h, 19h, ' Enter Esc ', 0
 
 ; ----------------------------------------------------------------------
 ; INT 21h: the safe point.  An insertion (INT 2Fh AL=1, or VFD INSERT)
@@ -1530,6 +2254,11 @@ formats:
 
 buf0:     times 512 db 0            ; the first FAT, the boot sector
 buf1:     times 512 db 0            ; the other FATs; the spot check
+chbuf:    times CWID * CHGT * 2 db 0    ; the screen under the chooser
+          align 2
+          times 512 db 0            ; the chooser's stack (interrupts
+                                    ; nest on it while it waits)
+chstacktop:
 
           align 2
           times 512 db 0                ; the driver's stack
@@ -1609,6 +2338,9 @@ main:
         mov di, s_insert
         call streq
         je cmd_insert
+        mov di, s_refresh
+        call streq
+        je cmd_refresh
         mov dx, m_badcmd
         jmp usage_error
 
@@ -1830,6 +2562,8 @@ cmd_mount:
         mov dx, m_noopen
         jmp fail_name
 .named:
+        call dir_check                  ; a directory: its first image
+
         ; write DOS's dirty buffers, so that the FAT and the image on
         ; the disk are what DOS has
         mov ah, 0Dh
@@ -1952,12 +2686,15 @@ cmd_mount:
         mov ah, 3Eh
         int 21h
         call mounted_line               ; mounted, but say what went wrong
+        mov es, [rseg]
+        mov bx, [rslot]
+        call cat_commit
         pop dx
         jmp fail
 .oldok: mov bx, [handle]
         mov ah, 3Eh
         int 21h
-        jmp mounted_msg
+        jmp mounted_cat
 
 ; another drive for a resident VFD, in a free slot
 attach:
@@ -2010,7 +2747,7 @@ attach:
         mov bx, [handle]
         mov ah, 3Eh
         int 21h
-        jmp mounted_msg
+        jmp mounted_cat
 
 ; first MOUNT: become the drive and stay resident
 install:
@@ -2032,7 +2769,45 @@ install:
         int 21h
         mov [old13], bx
         mov [old13 + 2], es
-        cli
+        mov ax, 3500h + 09h
+        int 21h
+        mov [old9], bx
+        mov [old9 + 2], es
+        mov ax, 3500h + 16h
+        int 21h
+        mov [old16], bx
+        mov [old16 + 2], es
+        mov ax, 3500h + 15h
+        int 21h
+        mov [old15], bx
+        mov [old15 + 2], es
+        mov ah, 0C0h                    ; does INT 9 call INT 15h AH=4Fh?
+        stc
+        int 15h
+        jc .xt
+        test ah, ah
+        jnz .xt
+        test byte [es:bx + 5], 10h
+        jz .xt
+        mov byte [kbmode], 1
+        jmp .kb
+.xt:    mov ax, 0F000h                  ; no: an IBM PC (FFh) or XT (FEh,
+        mov es, ax                      ; FBh), by its model byte?  Else
+        mov al, [es:0FFFEh]             ; no hotkey: a port 60h read is
+        cmp al, 0FFh                    ; not known to be safe
+        je .isxt
+        cmp al, 0FEh
+        je .isxt
+        cmp al, 0FBh
+        jne .kb
+.isxt:  mov byte [kbmode], 2
+.kb:
+        xor ax, ax                      ; the hotkey: F12 with an enhanced
+        mov es, ax                      ; keyboard (it has one), else F10
+        test byte [es:496h], 10h
+        jnz .f12
+        mov byte [hotscan], 44h
+.f12:   cli
         call attach_commit
         sti
         mov dx, int2f
@@ -2041,11 +2816,24 @@ install:
         mov dx, int13
         mov ax, 2500h + 13h
         int 21h
+        mov dx, int9
+        mov ax, 2500h + 09h
+        int 21h
+        mov dx, int16
+        mov ax, 2500h + 16h
+        int 21h
+        mov dx, int15
+        mov ax, 2500h + 15h
+        int 21h
         mov dx, int21                   ; last: nothing pending before
         mov ax, 2500h + 21h
         int 21h
 
         call mounted_line
+        push cs
+        pop es
+        mov bx, slots
+        call cat_commit
         mov si, m_resident
         call puts
         mov ax, resident_end + 15
@@ -2076,6 +2864,267 @@ mounted_msg:
         call mounted_line
         mov al, 0
         jmp exit
+
+; mounted_cat: mounted in slot rslot of the resident copy rseg, with
+; the catalog if a directory was mounted
+mounted_cat:
+        call mounted_line
+        mov es, [rseg]
+        mov bx, [rslot]
+        call cat_commit
+        mov al, 0
+        jmp exit
+
+; dir_check: if imgpath names a directory, scan it (scan_dir) for the
+; catalog, and make imgpath its first image: MOUNT goes on with that.
+; Refused if it has none.  Else nothing.
+dir_check:
+        mov si, imgpath
+        call strlen_si
+        mov bx, cx
+        cmp byte [imgpath + bx - 1], '\'   ; a root
+        je .dir
+        mov ax, 4300h
+        mov dx, imgpath
+        int 21h
+        jc .r
+        test cl, 10h
+        jz .r
+.dir:   mov si, imgpath
+        call strlen_si
+        cmp cx, CATDIRSZ - 1
+        jb .len
+        mov dx, m_dirlong
+        jmp fail_name
+.len:   push cs
+        pop es
+        mov di, catdir
+        inc cx
+        rep movsb
+        call scan_dir
+        jc fail_scan
+        cmp byte [catn], 0
+        jne .some
+        mov dx, m_noimages
+        jmp fail_name
+.some:  xor al, al
+        call build_path
+        mov si, chpath
+        mov di, imgpath
+        mov cx, CATDIRSZ + 14
+        rep movsb
+        mov word [argv + 4], imgpath    ; what messages name from now on
+        mov byte [dirmode], 1
+.r:     ret
+
+; scan_dir: the catalog (catn, catmore, catalog) of the directory catdir,
+; in this copy: every file of a standard image size (160K to 2.88M),
+; by name; the first MAXCAT kept.  Hidden and system files, and
+; directories, are not looked at.  CF and AX = DOS's error if the
+; directory could not be read to its end (an empty one can).
+scan_dir:
+        mov byte [catn], 0
+        mov word [catmore], 0
+        mov ah, 1Ah
+        mov dx, dta
+        int 21h
+        push cs
+        pop es
+        mov si, catdir                  ; catdir\*.*
+        mov di, chpath
+.cp:    lodsb
+        stosb
+        test al, al
+        jnz .cp
+        dec di
+        cmp byte [di - 1], '\'
+        je .star
+        mov al, '\'
+        stosb
+.star:  mov ax, '*.'
+        stosw
+        mov ax, '*'
+        stosw
+        mov ah, 4Eh
+        xor cx, cx
+        mov dx, chpath
+        int 21h
+        jnc .f
+        cmp ax, 2                       ; no file at all: empty
+        je .end
+        jmp .err
+.f:     call scan_one
+        mov ah, 4Fh
+        int 21h
+        jnc .f
+.err:   cmp ax, 18                      ; no more files: the end
+        stc
+        jne .r
+.end:   clc
+.r:     ret
+
+; fail_scan: "vfd: cannot list the directory 'DIR' (DOS error N)",
+; status 2, for scan_dir's error AX
+fail_scan:
+        push ax
+        mov si, m_prefix
+        call puts
+        mov si, m_cantlist
+        call puts
+        mov si, m_q1
+        call puts
+        mov si, catdir
+        call puts
+        mov si, m_doserr
+        call puts
+        pop ax
+        call putdec
+        mov si, m_rparen
+        call puts
+        mov al, 2
+        jmp exit
+
+; scan_one: the file DTA found, into the catalog if it is an image
+scan_one:
+        mov ax, [dta + 1Ah]             ; its size: a format's?
+        mov dx, [dta + 1Ch]
+        mov si, fmtsizes
+        xor bx, bx
+.s:     cmp ax, [si]
+        jne .n
+        cmp dx, [si + 2]
+        je .ok
+.n:     add si, 4
+        inc bx
+        cmp bx, 8
+        jb .s
+        ret
+.ok:    push cs
+        pop es
+        mov di, nbuf                    ; NAME.EXT as FCB-style NAMEEXT
+        mov cx, 11
+        mov al, ' '
+        rep stosb
+        mov [nbuf + 11], bl
+        mov si, dta + 1Eh
+        mov di, nbuf
+.c:     lodsb
+        test al, al
+        jz .named
+        cmp al, '.'
+        je .dot
+        stosb
+        jmp .c
+.dot:   mov di, nbuf + 8
+        jmp .c
+.named: xor dl, dl                      ; DL = where it goes
+.p:     cmp dl, [catn]
+        jae .at
+        mov al, dl
+        call entry_si
+        mov di, nbuf
+        mov cx, 11
+        repe cmpsb
+        ja .at                          ; the entry is after it
+        inc dl
+        jmp .p
+.at:    cmp dl, MAXCAT
+        jb .ins
+        inc word [catmore]              ; after the last kept
+        ret
+.ins:   mov al, [catn]
+        cmp al, MAXCAT
+        jb .room
+        inc word [catmore]              ; the last kept drops out
+        dec al
+.room:  mov [catn], al                  ; entries DL to AL - 1 move up
+        mov ah, al
+        sub ah, dl
+        mov al, ah
+        mov ah, 12
+        mul ah
+        mov cx, ax
+        mov al, [catn]
+        call entry_si
+        mov di, si
+        add di, 11
+        dec si
+        std
+        rep movsb
+        cld
+        inc byte [catn]
+        mov al, dl
+        call entry_si
+        mov di, si
+        mov si, nbuf
+        mov cx, 12
+        rep movsb
+        ret
+
+; cat_commit: if a directory was mounted (dirmode), its catalog goes to
+; the copy ES (this one when installing), for slot BX; then the
+; catalog's line
+cat_commit:
+        cmp byte [dirmode], 0
+        je .r
+        mov ax, es
+        mov dx, cs
+        cmp ax, dx
+        je .own
+        mov si, catn
+        mov di, si
+        mov cx, catalog + MAXCAT * 12 - catn
+        cli
+        rep movsb
+        mov [es:catslot], bx
+        sti
+        jmp cat_line
+.own:   mov [catslot], bx
+        jmp cat_line
+.r:     ret
+
+; cat_line: "A: chooses from 'DIR': N images, hotkey Ctrl+Alt+F12", for
+; the catalog of the resident copy ES
+cat_line:
+        mov bx, [es:catslot]
+        mov al, [es:bx + S.drive]
+        call putdrive
+        mov si, m_chooses
+        call puts
+        push ds
+        push es
+        pop ds
+        mov si, catdir
+        call puts
+        pop ds
+        mov si, m_q3
+        call puts
+        mov al, [es:catn]
+        xor ah, ah
+        push ax
+        call putdec
+        mov si, m_images
+        pop ax
+        cmp ax, 1
+        jne .pl
+        mov si, m_image
+.pl:    call puts
+        mov ax, [es:catmore]
+        test ax, ax
+        jz .hot
+        mov si, m_more1
+        call puts
+        call putdec
+        mov si, m_more2
+        call puts
+.hot:   mov si, m_hotnone
+        cmp byte [es:kbmode], 0
+        je .k
+        mov si, m_hotf12
+        cmp byte [es:hotscan], 58h
+        je .k
+        mov si, m_hotf10
+.k:     jmp puts
 
 ; find_slot: the slot of resident copy ES serving drive AL: CF clear
 ; and BX = it, or CF
@@ -2705,6 +3754,45 @@ reason_line:
 ; ----------------------------------------------------------------------
 ; VFD STATUS (also VFD alone): a line for each drive
 
+; ----------------------------------------------------------------------
+; VFD REFRESH: scan the mounted directory again, for the chooser
+
+cmd_refresh:
+        cmp word [argc], 1
+        je .n1
+        mov si, [argv]
+        mov dx, m_operands
+        jmp usage_error
+.n1:    call find_resident
+        jnc .inst
+        mov dx, m_notinst1
+        jmp fail
+.inst:  mov [rseg], es
+        mov bx, [es:catslot]
+        test bx, bx
+        jnz .cat
+        mov dx, m_nocat
+        jmp fail
+.cat:   push bx
+        push ds                         ; the directory's name, here
+        push es
+        pop ds
+        push cs
+        pop es
+        mov si, catdir
+        mov di, si
+        mov cx, CATDIRSZ
+        rep movsb
+        pop ds
+        call scan_dir                   ; on error the resident catalog
+        jc fail_scan                    ; stays as it was
+        mov byte [dirmode], 1
+        mov es, [rseg]
+        pop bx
+        call cat_commit
+        mov al, 0
+        jmp exit
+
 cmd_status:
         call find_resident
         jnc .inst
@@ -2766,7 +3854,11 @@ cmd_status:
         jmp .end
 .held:  mov si, m_leaks
         call puts
-.end:   mov al, 0
+.end:   mov es, [rseg]                  ; the catalog
+        cmp word [es:catslot], 0
+        je .nocat
+        call cat_line
+.nocat: mov al, 0
         jmp exit
 
 ; ----------------------------------------------------------------------
@@ -2996,6 +4088,21 @@ cmd_unload:
         mov ax, 252Fh
         int 21h
         pop ds
+        push ds
+        lds dx, [es:old16]
+        mov ax, 2516h
+        int 21h
+        pop ds
+        push ds
+        lds dx, [es:old9]
+        mov ax, 2509h
+        int 21h
+        pop ds
+        push ds
+        lds dx, [es:old15]
+        mov ax, 2515h
+        int 21h
+        pop ds
         mov es, [rseg]                  ; its PSP and memory
         mov ah, 49h
         int 21h
@@ -3208,12 +4315,14 @@ s_eject:   db 'EJECT', 0
 s_statusw: db 'STATUS', 0
 s_unload:  db 'UNLOAD', 0
 s_insert:  db 'INSERT', 0
+s_refresh: db 'REFRESH', 0
 s_replace: db '--REPLACE', 0
 
 m_usage:
-        db 'Usage: VFD MOUNT d: image [--replace]', 13, 10
+        db 'Usage: VFD MOUNT d: image|directory [--replace]', 13, 10
         db '       VFD INSERT d: image', 13, 10
         db '       VFD EJECT d:', 13, 10
+        db '       VFD REFRESH', 13, 10
         db '       VFD STATUS', 13, 10
         db '       VFD UNLOAD', 13, 10
         db 'Put a raw floppy image file in virtual drive d:, read-only;', 13, 10
@@ -3221,10 +4330,32 @@ m_usage:
         db 'open, and protected, until it is ejected or replaced.', 13, 10
         db 'INSERT changes the image as a disk change: at the next safe', 13, 10
         db 'point, checked then, and seen by DOS as a changed disk.', 13, 10
+        db 'MOUNT of a directory puts in its first image, and lists them', 13, 10
+        db 'all (160K to 2.88M, by name) for the chooser, which Ctrl+Alt+F12', 13, 10
+        db '(Ctrl+Alt+F10 without F12) opens in any text-mode program:', 13, 10
+        db 'arrows, PgUp, PgDn, Home, End; Enter changes the disk, Esc', 13, 10
+        db 'does not.  REFRESH lists the directory again.', 13, 10
         db 13, 10
         db '      --replace  let d: be a real floppy drive, until UNLOAD', 13, 10
         db '  -h, --help     display this help and exit', 13, 10
         db '      --version  output version information and exit', 13, 10, 0
+m_chooses: db " chooses from '", 0
+m_q3:      db "': ", 0
+m_images:  db ' images', 0
+m_image:   db ' image', 0
+m_more1:   db ' (', 0
+m_more2:   db ' more not listed)', 0
+m_hotf12:  db ', Ctrl+Alt+F12', 13, 10, 0
+m_hotf10:  db ', Ctrl+Alt+F10', 13, 10, 0
+m_hotnone: db ', no hotkey (the keyboard BIOS offers no safe way to take it)', 13, 10, 0
+m_cantlist: db 'cannot list the directory', 0
+m_doserr: db "' (DOS error ", 0
+m_rparen: db ')', 13, 10, 0
+m_noimages: db 'no floppy images (160K to 2.88M) in', 0
+m_dirlong: db 'the directory', 39, 's name is too long', 0
+m_nocat:   db 'no directory is mounted', 0
+fmtsizes:  dw 8000h, 2, 0D000h, 2, 0, 5, 0A000h, 5
+           dw 4000h, 0Bh, 0C000h, 12h, 8000h, 16h, 0, 2Dh
 m_version: db 'vfd (vfd16) ', VERSION, 13, 10, 0
 m_prefix:  db 'vfd: ', 0
 m_q1:      db " '", 0
@@ -3265,7 +4396,8 @@ m_curdrv:  db 'the current drive is', 0
 m_changed: db 'DOS', 39, 's drives were changed after VFD attached', 0
 m_hooked:  db 'another program hooked INT '
 m_hooknum: db '2Fh after VFD: unload it first', 0
-hooks:     dw 352Fh, int2f, '2F', 3521h, int21, '21', 3513h, int13, '13', 0
+hooks:     dw 352Fh, int2f, '2F', 3521h, int21, '21', 3513h, int13, '13'
+           dw 3509h, int9, '09', 3516h, int16, '16', 3515h, int15, '15', 0
 m_notinst1: db 'VFD is not installed', 0
 m_unloaded: db 'VFD unloaded', 13, 10, 0
 m_nofree:  db 'but DOS did not free its memory: it is lost until DOS restarts', 0
@@ -3300,6 +4432,9 @@ m_bytes:   db ' bytes', 13, 10, 0
 
         section .bss
 bss_start:
+dirmode:  resb 1                ; 1: MOUNT of a directory (its catalog)
+nbuf:     resb 12               ; an image's catalog entry
+dta:      resb 43               ; FindFirst's
 dosmaj:   resb 1
 criterr:  resb 1
 dosmin:   resb 1

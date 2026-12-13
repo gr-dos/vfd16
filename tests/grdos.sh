@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -50,7 +50,7 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" \
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
@@ -449,7 +449,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -558,7 +558,7 @@ says 47 "no BPB in its boot sector, and not a DOS 1 disk"
 rc 48 2
 says 48 "not a floppy image of a standard size"
 rc 49 2
-says 49 "cannot open"
+says 49 "no floppy images (160K to 2.88M) in"
 says 50 "A: is C:\\IMAGES\\PRE160.IMG"
 says 51 "TWO      DAT"
 n=52
@@ -617,6 +617,13 @@ bootc() {
         echo x > "$bd/noshare.flg"
         mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/noshare.flg" :: || exit 2
     fi
+    kpid=
+    if [ -n "${KEYS:-}" ]; then
+        rm -f "$bd/mon.sock" "$bd/dbg.log" "$bd/keys.ok" "$bd/keys.err"
+        set -- "$@" -debugcon "file:$bd/dbg.log" -qmp "unix:$bd/mon.sock,server,nowait"
+        python3 "$top/tests/keys.py" "$bd/mon.sock" "$bd/dbg.log" "$KEYS" "$bd" &
+        kpid=$!
+    fi
     timeout 300 "$QEMU" -display none -no-reboot -m 4 \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
         "$@" \
@@ -625,6 +632,10 @@ bootc() {
         -boot c >"$bd/qemu.log" 2>&1
     status=$?
     check "$bd: QEMU exit status $status, expected 1 (OFF.COM)" [ "$status" -eq 1 ]
+    if [ -n "$kpid" ]; then
+        wait "$kpid"
+        check "$bd: every keystroke typed ($(cat "$bd/keys.err" 2>/dev/null))" [ -f "$bd/keys.ok" ]
+    fi
     (
         cd "$bd" || exit 2
         mcopy -n -i "hd.img@@$HD_OFFSET" '::R*.TXT' '::O*.TXT' . 2>/dev/null
@@ -1444,6 +1455,440 @@ says 2 "held"
 rc 3 0
 says 3 "A: is C:\\IMAGES\\DISK2.IMG"
 says 4 "ONLY2    DAT"
+cd ..
+
+# ------------------------------------------------------------------
+# The chooser (M5).  MOUNT of a directory lists its images (by name;
+# files of other sizes skipped; 64 kept); the hotkey, typed into QEMU
+# (tests/keys.py, through its monitor) while FG waits for a key as an
+# installer does, opens the chooser over it; arrows, PgUp, PgDn, Home,
+# End, Enter and Esc pick; the screen and cursor are put back; the
+# image goes in at the next safe point.  An installer (FG INST) reads
+# disk 1, has disk 2 chosen, and reads it.  REFRESH sees an image added
+# on the host.  In a graphics mode the hotkey changes nothing.
+# KBSPY, a keyboard TSR loaded beneath VFD, checks that every call VFD
+# passes on (INT 9, 15h, 16h) reaches it with the caller's flags and
+# registers; FG KEYS reads keys (extended ones too) with VFD not
+# loaded, loaded with no catalog, and with one: the same each time.
+# The chooser declines a screen or page it does not fit; marks an image
+# put in by a lowercase name; a REFRESH or MOUNT whose directory cannot
+# be read to its end (gone, or an error KBSPY makes) changes nothing.
+# Last, with a BIOS that says it does not call INT 15h AH=4Fh, and not
+# an XT: no hotkey, and keys as without VFD.
+cp before.img choose.base.img
+cb="choose.base.img@@$HD_OFFSET"
+mmd -i "$cb" ::CAT0 ::CAT1 ::CAT2 ::CAT65 ::EXTRA ::CATX || exit 2
+head -c 1000 /dev/urandom > odd.img
+printf 'notes\r\n' > notes.txt
+mcopy -i "$cb" notes.txt ::CAT0/NOTES.TXT && mcopy -i "$cb" odd.img ::CAT0/BAD.IMG &&
+mcopy -i "$cb" notes.txt ::CAT1/NOTES.TXT && mcopy -i "$cb" odd.img ::CAT1/ODD.IMG || exit 2
+mformat -C -f 720 -v A1 -i a1.img :: && mcopy -i "$cb" a1.img ::CAT1/A1.IMG || exit 2
+for d in 1 2 3; do
+    printf 'DISK%s\r\n' $d > disk.id
+    mformat -C -f 360 -v D$d -i d$d.img :: && mcopy -i d$d.img disk.id ::DISK.ID || exit 2
+done
+mcopy -i "$cb" d1.img ::CAT2/D1.IMG && mcopy -i "$cb" d2.img ::CAT2/D2.IMG &&
+mcopy -i "$cb" d3.img ::EXTRA/D3.IMG || exit 2
+# 65 images, written last first: the scan sorts them, and keeps 64
+i=64
+while [ $i -ge 0 ]; do
+    n=$(printf 'I%02d' $i)
+    mformat -C -f 160 -v $n -i cat.img :: && mcopy -i "$cb" cat.img ::CAT65/$n.IMG || exit 2
+    i=$((i - 1))
+done
+mcopy -i "$cb" cat.img ::CATX/X1.IMG && mcopy -i "$cb" cat.img ::CATX/X2.IMG || exit 2
+mkdir -p choose
+cat > choose/steps.txt <<'EOS'
+kbspy load >c:\o23.txt
+fg keys k0 >c:\o24.txt
+kbspy report >c:\o25.txt
+vfd mount b: c:\extra\d3.img >c:\o26.txt
+call rc 26
+fg keys kn >c:\o27.txt
+vfd eject b: >nul
+vfd mount a: c:\cat0 >c:\o1.txt
+call rc 1
+vfd mount a: c:\cat65 >c:\o2.txt
+call rc 2
+fg keys k1 >c:\o28.txt
+vfd >c:\o3.txt
+fg wait w1 >c:\o4.txt
+vfd >c:\o5.txt
+fg wait w2 >c:\o6.txt
+vfd >c:\o7.txt
+fg wait w3 >c:\o8.txt
+vfd >c:\o9.txt
+fg wait w4 >c:\o10.txt
+vfd >c:\o11.txt
+vfd mount a: c:\cat2 >c:\o12.txt
+call rc 12
+fg inst i1 >c:\o13.txt
+copy c:\extra\d3.img c:\cat2 >nul
+vfd refresh >c:\o14.txt
+call rc 14
+fg wait w5 >c:\o15.txt
+vfd >c:\o16.txt
+vfdx flags a: c:\cat2\d2.img >c:\o29.txt
+vfd >c:\o30.txt
+fg wait w8 >c:\o31.txt
+vfd mount a: c:\cat1 >c:\o17.txt
+call rc 17
+fg graph g1 >c:\o18.txt
+vfd >c:\o19.txt
+fg wait w6 >c:\o20.txt
+fg wait w7 >c:\o22.txt
+fg narrow n1 >c:\o32.txt
+fg short n2 >c:\o33.txt
+fg offset n3 >c:\o34.txt
+fg page n4 >c:\o35.txt
+fg bda c1 487=00 462=03 44e=3000 44c=1000 >c:\o50.txt
+fg bda c2 487=00 462=04 44e=4000 44c=1000 >c:\o51.txt
+fg bda m1 m7 487=00 >c:\o52.txt
+fg bda m2 m7 487=00 462=01 44e=1000 >c:\o53.txt
+fg bda p1 44c=f00 >c:\o54.txt
+fg bda p2 462=01 44e=800 >c:\o55.txt
+kbspy hold >c:\o56.txt
+kbspy report >c:\o36.txt
+vfd mount a: c:\catx >c:\o37.txt
+call rc 37
+vfd insert a: c:\extra\d3.img >nul
+del c:\catx\x1.img
+del c:\catx\x2.img
+rd c:\catx
+vfd refresh >c:\o38.txt
+call rc 38
+vfd >c:\o39.txt
+vfd mount a: c:\cat65 >c:\o40.txt
+call rc 40
+kbspy fail 4f 31 3
+vfd refresh >c:\o41.txt
+call rc 41
+kbspy fail 4e 5
+vfd refresh >c:\o42.txt
+call rc 42
+kbspy fail 4f 31 3
+vfd mount a: c:\cat2 >c:\o43.txt
+call rc 43
+vfd >c:\o44.txt
+vfd unload >c:\o21.txt
+call rc 21
+kbspy noc0
+vfd mount a: c:\cat2 >c:\o45.txt
+call rc 45
+fg keys k2 >c:\o46.txt
+fg wait w9 >c:\o47.txt
+vfd unload >c:\o48.txt
+call rc 48
+kbspy c0
+EOS
+cat > choose/keys.txt <<'EOS'
+# k0, kn, k1: keys read with AH=10h and 00h, extended ones too (eight
+# keys for eight reads: SeaBIOS's AH=00h returns F12 too)
+wait k0
+key a up f12 kp_enter a up kp_enter b
+wait kn
+key a up f12 kp_enter a up kp_enter b
+wait k1
+key a up f12 kp_enter a up kp_enter b
+# w1: the chooser as it opens, then End, Enter
+wait w1
+key ctrl-alt-f12
+until VFD A:
+screen s1
+key end
+until I63
+screen s2
+key ret
+key x
+# w2: Home, Up (nothing above), Down three times
+wait w2
+key ctrl-alt-f12
+until VFD A:
+key home up down down down
+sleep 1
+screen s3
+key ret
+key x
+# w3: from I03, the image in the drive: PgDn, PgDn, PgUp, Down
+wait w3
+key ctrl-alt-f12
+until VFD A:
+key pgdn pgdn pgup down
+sleep 1
+screen s4
+key ret
+key x
+# w4: Down, then Esc: nothing changes
+wait w4
+key ctrl-alt-f12
+until VFD A:
+key down esc
+key x
+# i1: the installer asks for disk 2
+wait i1
+key ctrl-alt-f12
+until VFD A:
+screen s5
+key down ret
+key ret
+# w5: after REFRESH, the third image
+wait w5
+key ctrl-alt-f12
+until VFD A:
+screen s6
+key end ret
+key x
+# w8: the image in the drive, put in by a lowercase name: marked
+wait w8
+key ctrl-alt-f12
+until VFD A:
+screen s9
+key esc
+gone VFD A:
+key x
+# g1: graphics: the hotkey does nothing visible
+wait g1
+key ctrl-alt-f12
+sleep 2
+key x
+# w6: and it does not open later either
+wait w6
+sleep 2
+screen s7
+key x
+# w7: the hotkey held down: the chooser opens, Esc closes it while the
+# hotkey is still down, and the key repeating (F12 going down again, as
+# a keyboard repeats a key held down) does not open it again
+wait w7
+down ctrl alt f12
+until VFD A:
+down esc
+up esc
+gone VFD A:
+down f12 f12
+up f12 alt ctrl
+sleep 2
+screen s8
+key x
+# n1 to n4: a screen or page the chooser does not fit: declined
+wait n1
+key ctrl-alt-f12
+sleep 2
+screen s11
+key x
+wait n2
+key ctrl-alt-f12
+sleep 2
+screen s12
+key x
+wait n3
+key ctrl-alt-f12
+sleep 2
+screen s13
+key x
+wait n4
+key ctrl-alt-f12
+sleep 2
+screen s14
+key x
+# c1, m1: a CGA's last page (3, at 3000h, in its 16K), an MDA's only
+# page (mode 7, its 4K), as the BIOS data says (no EGA's state): the
+# chooser opens there; c2, m2: a page past them, p1: a page size too
+# small for the screen, p2: a page start that is not page x size:
+# declined
+wait c1
+at bb000
+key ctrl-alt-f12
+until VFD A:
+screen s21
+key esc
+gone VFD A:
+at b8000
+key x
+wait c2
+key ctrl-alt-f12
+sleep 2
+screen s22
+key x
+wait m1
+at b0000
+key ctrl-alt-f12
+until VFD A:
+screen s23
+key esc
+gone VFD A:
+at b8000
+key x
+wait m2
+at b0000
+key ctrl-alt-f12
+sleep 2
+screen s24
+at b8000
+key x
+wait p1
+key ctrl-alt-f12
+sleep 2
+screen s25
+key x
+wait p2
+key ctrl-alt-f12
+sleep 2
+screen s26
+key x
+# h1: the hotkey while VFD holds the chooser off (inside an INT 13h
+# call): VFD's wait sleeps meanwhile, and the key typed is read; h2:
+# once out, the chooser opens
+wait h1
+key ctrl-alt-f12
+sleep 3
+screen s27
+key a
+wait h2
+until VFD A:
+key esc
+gone VFD A:
+key x
+# k2, w9: no hotkey (the BIOS does not call INT 15h AH=4Fh, not an XT):
+# FG gets Ctrl+Alt+F12 itself
+wait k2
+key a up f12 kp_enter a up kp_enter b
+wait w9
+key ctrl-alt-f12
+EOS
+BASE=choose.base.img KEYS=$work/choose/keys.txt bootc choose
+rm -f choose.base.img
+cd choose || exit 2
+rc 1 2
+says 1 "no floppy images (160K to 2.88M) in 'C:\\CAT0'"
+rc 2 0
+says 2 "A: is C:\\CAT65\\I00.IMG, 320 sectors"
+says 2 "A: chooses from 'C:\\CAT65': 64 images (1 more not listed), Ctrl+Alt+F12"
+says 3 "A: chooses from 'C:\\CAT65': 64 images"
+# the list, sorted, from the top, the image in the drive selected
+check "chooser: its title" grep -q "VFD A: C:.CAT65" s1
+check "chooser: I00 selected and marked as in the drive" grep -q '^S|.*| \* I00      IMG    160K' s1
+check "chooser: I14 is the last line shown" sh -c "grep -q 'I14      IMG' s1 && ! grep -q 'I15' s1"
+check "chooser: End shows I49 to I63, I63 selected" \
+    sh -c "grep -q '^S|.*I63      IMG' s2 && grep -q 'I49      IMG' s2 && ! grep -q 'I48 ' s2 && ! grep -q I64 s2"
+check "chooser: the help line" grep -q "read-only = ^v Enter Esc" s1
+says 4 "key 2D"
+says 4 "screen kept"
+says 4 "cursor kept"
+says 4 "cursor shape kept"
+says 5 "A: is C:\\CAT65\\I63.IMG"
+check "chooser: Home, Up, Down x3 selects I03" grep -q '^S|.*I03      IMG' s3
+says 6 "key 2D"
+says 7 "A: is C:\\CAT65\\I03.IMG"
+check "chooser: from I03, PgDn, PgDn, PgUp, Down selects I19" grep -q '^S|.*I19      IMG' s4
+says 9 "A: is C:\\CAT65\\I19.IMG"
+says 10 "key 2D"
+says 10 "screen kept"
+says 11 "A: is C:\\CAT65\\I19.IMG"
+# an installer: disk 1, the chooser, disk 2
+rc 12 0
+says 12 "A: chooses from 'C:\\CAT2': 2 images"
+check "chooser: D1 and D2 listed" sh -c "grep -q '^S|.*\* D1       IMG    360K' s5 && grep -q 'D2       IMG    360K' s5"
+says 13 "read: DISK1"
+says 13 "key 1C"
+says 13 "screen kept"
+says 13 "cursor kept"
+says 13 "read: DISK2"
+# REFRESH
+rc 14 0
+says 14 "A: chooses from 'C:\\CAT2': 3 images"
+check "chooser: D3 listed after REFRESH" grep -q 'D3       IMG' s6
+says 15 "key 2D"
+says 16 "A: is C:\\CAT2\\D3.IMG"
+# one image among other files; graphics
+rc 17 0
+says 17 "A: chooses from 'C:\\CAT1': 1 image,"
+says 18 "key 2D"
+says 18 "video kept"
+says 18 "mode kept"
+says 19 "A: is C:\\CAT1\\A1.IMG"
+says 20 "key 2D"
+check "chooser: the hotkey in graphics mode does not open it later" sh -c "! grep -q 'VFD A:' s7"
+says 22 "key 2D"
+says 22 "screen kept"
+check "chooser: a held hotkey opens it once" sh -c "! grep -q 'VFD A:' s8"
+# keys: as without VFD, with a catalog or not; KBSPY's calls unchanged
+for k in 24 27 28 46; do
+    for e in "10h: 1E61" "10h: 48E0" "10h: 8600" "10h: E00D" "00h: 1E61" "00h: 4800" "00h: 1C0D" "00h: 3062"; do
+        says $k "$e"
+    done
+done
+says 24 "registers kept"
+check "keys: no line has a register changed" sh -c "! grep -q 'registers changed' O24.TXT O27.TXT O28.TXT O46.TXT"
+check "keys: VFD with no catalog reads them as without it" cmp -s O24.TXT O27.TXT
+check "keys: VFD with a catalog reads them as without it" cmp -s O24.TXT O28.TXT
+check "keys: VFD with no hotkey reads them as without it" cmp -s O24.TXT O46.TXT
+for k in 25 36; do
+    says $k "int9: called, flags changed 0"
+    says $k "int15: called, flags changed 0"
+    says $k "int16: called, flags changed 0"
+    says $k "int15 4Fh: called"
+    says $k "int15 E9h, flags set: flags kept, registers kept"
+    says $k "int15 E9h, flags clear: flags kept, registers kept"
+done
+says 36 "2D AD"
+# the image put in by a lowercase name
+says 30 "A: is c:\\cat2\\d2.img"
+check "chooser: D2, put in by a lowercase name, marked and selected" grep -q '^S|.*\* D2       IMG' s9
+says 31 "screen kept"
+# a screen or page it does not fit
+n=11
+for k in 32 33 34 35; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+    check "chooser: declined (s$n)" sh -c "! grep -q 'VFD A:' s$n"
+    n=$((n + 1))
+done
+# the adapter's memory and the page, as the BIOS data says
+for k in 50 51 52 53 54 55; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+done
+check "chooser: on a CGA's page 3" grep -q 'VFD A:' s21
+check "chooser: on an MDA" grep -q 'VFD A:' s23
+for n in 22 24 25 26; do
+    check "chooser: declined (s$n)" sh -c "! grep -q 'VFD A:' s$n"
+done
+# held off: asleep, not polling; the key read; then the chooser
+says 56 "held: key 1E61"
+says 56 "then: key 2D"
+check "chooser: held off while VFD is busy" sh -c "! grep -q 'VFD A:' s27"
+check "chooser: a wait held off sleeps (a peek a tick or so)" sh -c '
+    l=$(tr -d "\r" < O56.TXT | grep "^held:")
+    p=$(echo "$l" | sed "s/.*peeks \([0-9]*\).*/\1/")
+    t=$(echo "$l" | sed "s/.*ticks \([0-9]*\).*/\1/")
+    [ "$t" -ge 40 ] && [ "$p" -le $((t * 3 + 20)) ]'
+# a directory that cannot be read: nothing changes
+rc 37 0
+rc 38 2
+says 38 "cannot list the directory 'C:\\CATX' (DOS error 3)"
+says 39 "A: chooses from 'C:\\CATX': 2 images"
+says 39 "A: is C:\\EXTRA\\D3.IMG"
+rc 40 0
+rc 41 2
+says 41 "cannot list the directory 'C:\\CAT65' (DOS error 31)"
+rc 42 2
+says 42 "cannot list the directory 'C:\\CAT65' (DOS error 5)"
+rc 43 2
+says 43 "cannot list the directory 'C:\\CAT2' (DOS error 31)"
+says 44 "A: chooses from 'C:\\CAT65': 64 images (1 more not listed)"
+says 44 "A: is C:\\CAT65\\I00.IMG"
+rc 21 0
+# no hotkey
+rc 45 0
+says 45 "no hotkey"
+says 47 "key 8C"
+says 47 "screen kept"
+rc 48 0
 cd ..
 
 # ------------------------------------------------------------------

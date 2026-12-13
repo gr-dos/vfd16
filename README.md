@@ -6,13 +6,14 @@ floppy image files on a hard disk or CF card served as a real `A:` or
 drive while a program (an installer asking for disk 2) keeps running.
 The plan is [issue #1](https://github.com/gr-dos/vfd16/issues/1).
 
-**Status: M4, disk switching.** `VFD.COM` serves raw floppy images
+**Status: M5, the chooser.** `VFD.COM` serves raw floppy images
 as up to two read-only drives, `A:` and `B:` included, protects each
-image on the host while it is mounted, changes disks the way the
-chooser will (at a safe point, checked, seen by DOS as a disk change),
-and unloads, leaving DOS's drives as they were. The disk chooser,
-hotkey and writable media are milestones M5 to M8, so it is not yet
-the tool the issue asks for:
+image on the host while it is mounted, lists a directory of images and
+lets you change disks from a chooser that pops up over a running
+text-mode program (checked, at a safe point, seen by DOS as a disk
+change), and unloads, leaving DOS's drives as they were. A
+configurable hotkey, writable media and real-hardware testing are
+milestones M6 to M8, so it is not yet the tool the issue asks for:
 
 - [`docs/design.md`](docs/design.md): the design decision record. It
   covers the architectures compared, the one chosen and why, drive
@@ -30,12 +31,14 @@ the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(6,576 bytes) as a read-only block device with two units:
+(10,944 bytes) as a read-only block device with two units:
 
-    VFD MOUNT A: C:\IMAGES\DISK1.IMG    put an image in A:
-    VFD MOUNT B: C:\IMAGES\DISK2.IMG    and another in B:
+    VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
+                                        chooser, and put in the first
+    VFD MOUNT B: C:\IMAGES\DISK2.IMG    put an image in B:
     VFD MOUNT A: C:\IMAGES\DISK3.IMG    change A:'s (another format is fine)
-    VFD INSERT A: C:\IMAGES\DISK4.IMG   change it as the chooser will
+    VFD INSERT A: C:\IMAGES\DISK4.IMG   change it as the chooser does
+    VFD REFRESH                         list the directory again
     VFD EJECT A:                        empty the drive
     VFD STATUS                          what is in each drive
     VFD UNLOAD                          give the drives back to DOS
@@ -43,8 +46,9 @@ the tool the issue asks for:
                                         take a real floppy drive's place
     VFD --help, VFD --version
 
-    A: is C:\IMAGES\DISK1.IMG, 2880 sectors in 1 extents on C:, read-only
-    VFD installed, resident 6576 bytes
+    A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
+    A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
+    VFD installed, resident 10944 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -53,10 +57,11 @@ A letter DOS has no drive for, below `LASTDRIVE`, also works. A real
 floppy drive is taken only with `--replace`; no drive is taken while a
 file is open on it (the "B: is A:" alias included); a hard disk, `SUBST`, `JOIN` or network drive never.
 `UNLOAD` puts back everything VFD changed in DOS (the drive tables, the
-chain of drives, the number of drives, INT 2Fh, 21h and 13h) and frees its memory;
+chain of drives, the number of drives, INT 2Fh, 21h, 13h, 9, 15h and
+16h) and frees its memory;
 it refuses, changing nothing, while a file is open on a VFD drive, while
-one is the current drive, or if another program has since hooked INT
-2Fh, 21h or 13h or changed DOS's drives. If DOS will not close an image, that
+one is the current drive, or if another program has since hooked one of
+those interrupts or changed DOS's drives. If DOS will not close an image, that
 image stays in its drive and VFD stays installed, to try again; a
 failure DOS reports once the drives are back is reported too. The image
 may not be on a VFD drive itself (nor on a `SUBST` of one). The image
@@ -72,11 +77,45 @@ copied while it is mounted: `EJECT` it first. Tools that write the disk
 below DOS (CHKDSK /F, defragmenters, disk editors) must not be run while
 an image is mounted. It may be fragmented, in up to 64 pieces.
 Writes fail with "write protect". `CHKDSK` (without `/F`) works on a
-VFD drive. It has no hotkey or chooser yet: those are milestones M5 to
-M8.
+VFD drive. Writable images are milestone M7.
 
-`INSERT` is how the chooser (M5) will change disks, and works from the
-prompt now: VFD only records the image, then puts it in at the next
+### The chooser
+
+`MOUNT` of a directory lists the images in it, at the prompt: every
+file of a standard floppy size (160K to 2.88M), by name, 64 at most
+(more are counted, not listed; hidden files and subdirectories are not
+looked at). It puts the first in the drive. Then, in any program
+running in a text mode, **Ctrl+Alt+F12** (Ctrl+Alt+F10 on a keyboard
+without F12) opens the chooser over it:
+
+    += VFD A: C:\IMAGES\KQ4 =================+
+    | * DISK1    IMG   1.44M                 |
+    |   DISK2    IMG   1.44M                 |   (the selected line in
+    |   DISK3    IMG   1.44M                 |    reverse video; * the
+    |   DISK4    IMG   1.44M                 |    image in the drive)
+    += read-only = ^v Enter Esc =============+
+
+Up, Down, PgUp, PgDn, Home and End move; **Enter** changes the disk, and
+**Esc** leaves it as it is. The screen under the chooser and the cursor
+are put back as they were. The chooser reads only what `MOUNT` listed
+and does no disk I/O: Enter records the image, which goes in as
+`INSERT`'s does, at the program's next DOS call, checked then. It opens
+when the program next reads or checks the keyboard, as an installer
+waiting for "insert disk 2" does; a program that never does (one that
+reads the keyboard's port itself) never shows it. In a graphics mode the
+hotkey does nothing, as on a screen or page too small for the chooser.
+On a machine whose BIOS does not offer the keyboard intercept (INT 15h
+AH=4Fh) and that is not an IBM PC or XT, there is no hotkey (MOUNT and
+STATUS say so): VFD does not risk losing keys. A directory that cannot
+be read to its end is refused, and `REFRESH` then keeps the list it
+had. Only one directory is listed at a time, for the
+drive it was mounted on. `REFRESH` lists it again, after images are
+added or removed on the host. Choosing another hotkey is milestone M6.
+
+### Changing disks
+
+`INSERT` is how the chooser changes disks, and works from the prompt
+too: VFD only records the image, then puts it in at the next
 *safe point*, the start of the next DOS call made while DOS is idle
 (at the prompt, right away). There it opens and holds the image, checks
 it as `MOUNT` does, SHARE included (but for a spot check of each piece
@@ -164,6 +203,19 @@ same disk, it checks:
 - the insertion call and its safe point (`VFDX`): each condition that
   defers it, the caller's flags, registers, PSP, extended error and
   INT 23h/24h kept, a cancelled insertion;
+- the chooser, typed at as a person would (QEMU's keyboard, through
+  its monitor: `tests/keys.py`) while a program waits for a key: a
+  directory of 65 images (64 listed, by name, though written in reverse
+  order), one among other files, and one with none; the list on the
+  screen, the image in the drive marked and selected, scrolling; every
+  key; Esc changing nothing; an installer reading disk 1, choosing disk
+  2 and reading it; the screen and cursor put back; `REFRESH`; the
+  hotkey held down; a graphics mode, and screens or pages the chooser
+  does not fit, left untouched; a keyboard TSR beneath VFD getting
+  every call with the caller's flags and registers; keys, extended ones
+  too, read as without VFD; an image put in by a lowercase name marked;
+  a directory that cannot be read changing nothing; no hotkey on a BIOS
+  that does not offer the keyboard intercept;
 - an image on a VFD drive (directly or through `SUBST`) refused; the
   single-drive alias `B:` refused with a file open through it; BPBs with
   a geometry not the format's refused;
@@ -220,6 +272,12 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   drive's sectors
 - `tests/midswap.asm`: test helper that asks VFD for another disk in
   the middle of a long read
+- `tests/fg.asm`: test helper that waits for a key as an installer does
+  (in a text or graphics mode), and says whether its screen was kept
+- `tests/kbspy.asm`: test helper, a keyboard TSR loaded beneath VFD
+  that checks the calls VFD passes on, and can make the BIOS deny the
+  keyboard intercept or a directory search fail
+- `tests/keys.py`: test helper that types at QEMU and reads its screen
 - `tests/vfdx.asm`: test helper that drives VFD's INT 2Fh calls and its
   safe point directly
 - `tests/mbr.asm`: the tests' master boot record (from
