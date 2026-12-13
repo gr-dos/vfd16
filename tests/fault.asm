@@ -2,28 +2,45 @@
 ;
 ; A test helper, never part of VFD.  "FAULT n" sets the faults below,
 ; the sum of those wanted (0: none), and prints "fault n".  The first
-; run stays resident, hooking INT 21h and INT 2Fh; later runs change
-; the resident copy's faults (found through INT 2Fh AX=D700h).
+; run stays resident, hooking INT 21h, INT 2Fh and INT 13h; later runs
+; change the resident copy's faults (found through INT 2Fh AX=D700h).
+; Loaded before VFD, it sits below VFD's hooks and sees what VFD passes
+; on; loaded after, above them.
 ;
-;   1  SHARE's installation check (INT 2Fh AX=1000h) answers "installed"
-;   2  an open for reading, denying all (INT 21h AX=3D10h), is refused
-;      with "access denied" (5) without DOS seeing it, so DOS's extended
-;      error is not a sharing violation
-;   4  a read of 4096 bytes (INT 21h AH=3Fh, CX=4096), as VFD's MOUNT
-;      makes, first raises a critical error (read fault) that may only
-;      be ignored, then is done as usual, so its data look good
-;   8  the same, but the critical error may be failed: if it is, the
-;      read fails with error 53h
-;  16  once: a close (INT 21h AH=3Eh) made while another PSP is set with
-;      AH=50h (as VFD closes the resident copy's image handles) fails
-;      with "invalid handle" (6) without DOS seeing it: the file stays
-;      open.  AH=50h calls are taken to come in pairs, set and back.
-;  32  once: such a close first raises a critical error that may only
-;      be ignored, then is done as usual
-;  64  once: freeing a program's own PSP block (INT 21h AH=49h, ES = a
-;      block whose owner is itself, as VFD's UNLOAD frees the resident
-;      copy) fails with "memory control blocks destroyed" (7) without
-;      DOS seeing it
+;     1  SHARE's installation check (INT 2Fh AX=1000h) answers "installed"
+;     2  an open for reading, denying all (INT 21h AX=3D10h), is refused
+;        with "access denied" (5) without DOS seeing it, so DOS's
+;        extended error is not a sharing violation
+;     4  a read of 4096 bytes (INT 21h AH=3Fh, CX=4096), as VFD's MOUNT
+;        makes, first raises a critical error (read fault) that may only
+;        be ignored, then is done as usual, so its data look good
+;     8  the same, but the critical error may be failed: if it is, the
+;        read fails with error 53h
+;    16  once: a close (INT 21h AH=3Eh, not of handle FFFFh) made while another PSP is set
+;        with AH=50h (as VFD closes the resident copy's image handles)
+;        fails with "invalid handle" (6) without DOS seeing it: the file
+;        stays open.  AH=50h calls are taken to come in pairs, set and
+;        back.
+;    32  once: such a close first raises a critical error that may only
+;        be ignored, then is done as usual
+;    64  once: freeing a program's own PSP block (INT 21h AH=49h, ES = a
+;        block whose owner is itself, as VFD's UNLOAD frees the resident
+;        copy) fails with "memory control blocks destroyed" (7) without
+;        DOS seeing it
+;   128  every close as in 16 fails, until FAULT is run again without it
+;   256  SHARE's installation check answers "not installed" (AL=0)
+;   512  an INT 13h call AH=08h for drive 80h (get parameters) makes an
+;        INT 21h AH=0Bh call from inside it, before the BIOS has it: a
+;        DOS call while a BIOS disk call is in progress
+;  1024  an open for reading, denying all (AX=3D10h), is made denying
+;        none (3D40h): as if sharing were not enforced
+;  2048  once: after an open (AH=3Dh) made while another PSP is set (as
+;        VFD's MOUNT opens the resident copy's handle), the next disk
+;        reset (AH=0Dh) first raises a critical error that may only be
+;        ignored, then is done as usual
+;
+; Always: the flags each INT 21h AH=0Bh call arrives with are recorded,
+; and counted; INT 2Fh AX=D701h returns them in BX, the count in CX.
 ;
 ; Build: nasm -f bin -o fault.com fault.asm
 
@@ -34,42 +51,104 @@
 
 old21:  dd 0
 old2f:  dd 0
-mode:   db 0
+old13:  dd 0
+mode:   dw 0
 inpsp:  db 0                            ; 1: between AH=50h calls
+armed:  db 0                            ; 2048: an open was seen
+lastfl: dw 0                            ; flags of the last AH=0Bh call
+count0b: dw 0
 devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
         db 1, 'FAULT  '
 
 int2f:  cmp ax, 0D700h
-        jne .share
+        jne .rec
         mov al, 0FFh
         mov bx, 'FA'
         push cs
         pop es
         iret
+.rec:   cmp ax, 0D701h
+        jne .share
+        mov bx, [cs:lastfl]
+        mov cx, [cs:count0b]
+        iret
 .share: cmp ax, 1000h
         jne .chain
-        test byte [cs:mode], 1
+        test word [cs:mode], 256
+        jz .inst
+        mov al, 0
+        iret
+.inst:  test word [cs:mode], 1
         jz .chain
         mov al, 0FFh
         iret
 .chain: jmp far [cs:old2f]
 
-int21:  cmp ah, 50h
+int13:  cmp ah, 08h
+        jne .chain
+        cmp dl, 80h
+        jne .chain
+        test word [cs:mode], 512
+        jz .chain
+        push ax
+        mov ah, 0Bh
+        int 21h
+        pop ax
+.chain: jmp far [cs:old13]
+
+int21:  pushf                           ; the flags as they came
+        cmp ah, 0Bh
+        jne .nrec
+        push ax
+        push bp
+        mov bp, sp
+        mov ax, [bp + 4]
+        mov [cs:lastfl], ax
+        inc word [cs:count0b]
+        pop bp
+        pop ax
+        popf
+        jmp .chain
+.nrec:  popf
+.psp:   cmp ah, 50h
         jne .close
         xor byte [cs:inpsp], 1
         jmp .chain
-.close: cmp ah, 3Eh
-        jne .free
+.close: cmp ah, 3Dh                     ; 2048: arm at an open in a pair
+        jne .cl
+        cmp byte [cs:inpsp], 0
+        je .open
+        test word [cs:mode], 2048
+        jz .open
+        mov byte [cs:armed], 1
+        jmp .open
+.cl:    cmp ah, 3Eh
+        jne .reset
         cmp byte [cs:inpsp], 0
         je .chain
-        test byte [cs:mode], 16
+        cmp bx, 0FFFFh                  ; (no file: VFD's known error)
+        je .chain
+        test word [cs:mode], 128
+        jnz .cfail
+        test word [cs:mode], 16
         jz .ccrit
-        and byte [cs:mode], ~16
-        mov ax, 6
+        and word [cs:mode], ~16
+.cfail: mov ax, 6
         jmp .cf
-.ccrit: test byte [cs:mode], 32
+.ccrit: test word [cs:mode], 32
         jz .chain
-        and byte [cs:mode], ~32
+        and word [cs:mode], ~32
+        push ax
+        mov ah, 26h                     ; ignore only
+        call crit
+        pop ax
+        jmp .chain
+.reset: cmp ah, 0Dh
+        jne .free
+        cmp byte [cs:armed], 0
+        je .chain
+        mov byte [cs:armed], 0
+        and word [cs:mode], ~2048
         push ax
         mov ah, 26h                     ; ignore only
         call crit
@@ -77,7 +156,7 @@ int21:  cmp ah, 50h
         jmp .chain
 .free:  cmp ah, 49h
         jne .open
-        test byte [cs:mode], 64
+        test word [cs:mode], 64
         jz .chain
         push ax
         push ds
@@ -89,12 +168,16 @@ int21:  cmp ah, 50h
         pop ds
         pop ax
         jne .chain
-        and byte [cs:mode], ~64
+        and word [cs:mode], ~64
         mov ax, 7
         jmp .cf
 .open:  cmp ax, 3D10h
         jne .read
-        test byte [cs:mode], 2
+        test word [cs:mode], 1024
+        jz .o2
+        mov al, 40h                     ; deny none: SHARE lets it by
+        jmp .chain
+.o2:    test word [cs:mode], 2
         jz .chain
         mov ax, 5
         jmp .cf
@@ -102,11 +185,11 @@ int21:  cmp ah, 50h
         jne .chain
         cmp cx, 4096
         jne .chain
-        test byte [cs:mode], 0Ch
+        test word [cs:mode], 0Ch
         jz .chain
         push ax
         mov ah, 26h                     ; read, data area, ignore allowed
-        test byte [cs:mode], 8
+        test word [cs:mode], 8
         jz .ah
         or ah, 08h                      ; fail allowed
 .ah:    call crit
@@ -149,21 +232,26 @@ crit:   push bx
 resident_end:
 
 main:   mov si, 81h                     ; n
-        xor bl, bl
+        xor bx, bx
 .sk:    lodsb
         cmp al, ' '
         je .sk
 .dig:   sub al, '0'
         cmp al, 9
         ja .got
-        mov cl, al
-        mov al, 10
-        mul bl
-        add al, cl
-        mov bl, al
+        xor ah, ah
+        push ax
+        mov ax, 10
+        mul bx
+        pop bx
+        add bx, ax
         lodsb
         jmp .dig
-.got:   mov al, bl
+.got:   mov [num], bx
+        mov dx, s_fault
+        mov ah, 9
+        int 21h
+        mov ax, [num]
         call putnum
         mov ax, 0D700h
         xor bx, bx
@@ -172,12 +260,14 @@ main:   mov si, 81h                     ; n
         jne .inst
         cmp bx, 'FA'
         jne .inst
-        mov al, [num]
-        mov [es:mode], al
+        mov ax, [num]
+        mov [es:mode], ax
+        mov byte [es:inpsp], 0
+        mov byte [es:armed], 0
         mov ax, 4C00h
         int 21h
-.inst:  mov al, [num]
-        mov [mode], al
+.inst:  mov ax, [num]
+        mov [mode], ax
         mov ax, 3521h
         int 21h
         mov [old21], bx
@@ -186,42 +276,42 @@ main:   mov si, 81h                     ; n
         int 21h
         mov [old2f], bx
         mov [old2f + 2], es
+        mov ax, 3513h
+        int 21h
+        mov [old13], bx
+        mov [old13 + 2], es
         mov dx, int21
         mov ax, 2521h
         int 21h
         mov dx, int2f
         mov ax, 252Fh
         int 21h
+        mov dx, int13
+        mov ax, 2513h
+        int 21h
         mov ax, 3100h
         mov dx, (resident_end - $$ + 100h + 15) >> 4
         int 21h
 
-; putnum: "fault AL" (0 to 99); keeps AL in num
-putnum: mov [num], al
-        mov dx, s_fault
-        mov ah, 9
-        int 21h
-        mov al, [num]
-        xor ah, ah
-        mov bl, 10
-        div bl
-        push ax
-        test al, al
-        jz .one
-        mov dl, al
+; putnum: AX in decimal, then the line's end
+putnum: xor cx, cx
+        mov bx, 10
+.d:     xor dx, dx
+        div bx
+        push dx
+        inc cx
+        test ax, ax
+        jnz .d
+.o:     pop dx
         add dl, '0'
         mov ah, 2
         int 21h
-.one:   pop ax
-        mov dl, ah
-        add dl, '0'
-        mov ah, 2
-        int 21h
+        loop .o
         mov dx, s_nl
         mov ah, 9
         int 21h
         ret
 
-num:    db 0
+num:    dw 0
 s_fault: db 'fault $'
 s_nl:   db 13, 10, '$'

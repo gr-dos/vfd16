@@ -1,4 +1,4 @@
-; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M3: read-only)
+; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M4: read-only)
 ;
 ; A resident, read-only virtual floppy drive for real-mode DOS, backed by
 ; a raw floppy image file on a local FAT12/FAT16 hard disk (see
@@ -38,14 +38,22 @@
 ;     make the next media check answer "changed", so DOS drops its
 ;     buffers and asks for the new BPB, which may be of another format.
 ;
+;   * Changing disks from inside a running program (M4, for M5's
+;     chooser): INSERT, or INT 2Fh AL=1 from anywhere, only records the
+;     image.  It goes in at the next safe point, the entry of an INT 21h
+;     call made while DOS is idle, where the resident copy opens and
+;     holds it and checks it as MOUNT does (examine), all with DOS's
+;     own calls and never inside a request.  A refused image leaves the
+;     drive empty, with the reason in STATUS.
+;
 ; Writes are refused with "write protect".  There is no hotkey and no
 ; chooser: those are later milestones.  Needs DOS 3.10 or later (the CDS) and SHARE; tested on
 ; GR-DOS (MS-DOS 4.00).
 ;
 ; Build: nasm -f bin -DVERSION='"0.01"' -o vfd.com vfd.asm
 ;
-; Usage: VFD MOUNT d: image [--replace] | VFD EJECT d: | VFD STATUS |
-;        VFD UNLOAD | VFD --help
+; Usage: VFD MOUNT d: image [--replace] | VFD INSERT d: image |
+;        VFD EJECT d: | VFD STATUS | VFD UNLOAD | VFD --help
 ;
 ; Every message goes to standard output, so that the tests can check it.
 ; Exit status: 0 done, 1 bad usage, 2 the operation failed.
@@ -69,6 +77,8 @@ MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
 struc S
 .mounted:   resb 1              ; 1: an image is in the drive
 .changed:   resb 1              ; 1: the next media check says "changed"
+.pending:   resb 1              ; 1: ppath goes in at the next safe point
+.reason:    resb 1              ; why the last insertion was refused (E_)
 .drive:     resb 1              ; the drive (0 = A:)
 .hostdrv:   resb 1              ; the drive the image is on
 .hostunit:  resb 1              ; its unit on its driver
@@ -93,6 +103,28 @@ struc S
 .dpb:       resb 40             ; the drive's DPB (DOS keeps it up to date)
 endstruc
 
+; Why an image was refused (MOUNT) or an insertion failed: the transient
+; part's errmsg table has the message for each.
+E_NOSFT    equ 1                ; (MOUNT says these without the name)
+E_NOTLOCAL equ 2
+E_SELFHOST equ 3
+E_ONVFD    equ 4
+E_SECSIZE  equ 5
+E_NOSHARE  equ 6
+E_NOPROBE  equ 7
+E_OPEN     equ 8
+E_BADSIZE  equ 9
+E_BADBPB   equ 10
+E_NOBPB    equ 11
+E_FRAG     equ 12
+E_CHAIN    equ 13
+E_FATCOPIES equ 14
+E_READFAT  equ 15
+E_READIMG  equ 16
+E_DIFFER   equ 17
+E_CRIT     equ 18
+E_CLEANUP  equ 19               ; an image VFD is done with will still not close
+
         jmp main
 
 ; ======================================================================
@@ -112,6 +144,27 @@ devhdr: dw -1, -1               ; not in the device chain
 
 reqptr:   dd 0                  ; DOS's request header
 old2f:    dd 0
+old21:    dd 0
+old13:    dd 0
+indos:    dd 0                  ; DOS's InDOS flag (the critical error
+                                ; flag is the byte before it, DOS 3.1+)
+work:     db 0                  ; 1: an insertion is pending
+inserts:  dw 0                  ; insertions carried out (INT 2Fh AL=3)
+; handles of the resident PSP that DOS would not close (FFFFh: none),
+; kept until a close succeeds.  Every insertion, MOUNT, EJECT and
+; UNLOAD first closes them all, and goes on only if the table is empty;
+; then it adds at most NLEAK (an insertion: the sharing probe's handle,
+; a refused image's, the old image's; MOUNT: one), so no entry is ever
+; overwritten.
+NLEAK     equ 3
+leaks:    times NLEAK dw 0FFFFh
+inwork:   db 0                  ; 1: the safe point is running
+cliact:   db 0                  ; 1: a VFD command is running
+busy13:   db 0                  ; INT 13h calls in progress
+drvbusy:  db 0                  ; 1: VFD's driver is serving a request
+pslot:    dw 0                  ; the slot ppath is for
+ppath:    times 128 db 0        ; the image to insert (INSERT, the chooser)
+rcrit:    db 0                  ; a critical error in the safe point
 iosysdrv: dd 0                  ; IO.SYS's block driver (the first DPB's
                                 ; when VFD was installed)
 savess:   dw 0
@@ -123,26 +176,488 @@ hostpkt:  times 32 db 0         ; request header for the host driver
 hstrat:   dd 0                  ; the host driver's entries, for one call
 hintr:    dd 0
 
+; examine's work (MOUNT's, in the transient copy, and the safe point's)
+handle:   dw 0                  ; the image, open in the current PSP
+vfdseg:   dw 0                  ; the resident VFD's segment, or 0
+firclus:  dw 0
+fsize:    dd 0
+stdbpb:   dw 0                  ; the standard format of the image's size
+spc:      dw 0                  ; the host's sectors a cluster
+shift:    db 0, 0
+firstfat: dw 0
+firstsec: dw 0
+maxclus:  dw 0
+fatsecs:  dw 0
+nfats:    db 0, 0
+need:     dw 0
+clus:     dw 0
+fnclus:   dw 0
+fnoff:    dw 0
+fnsec:    dw 0
+fnval:    dw 0
+cache0:   dw 0                  ; the host sector in buf0 (FFFFh: none)
+cache1:   dw 0                  ; and in buf1
+xsec:     dw 0
+spss:     dw 0                  ; the safe point's caller's stack
+spsp:     dw 0
+spsp_psp: dw 0                  ; the caller's PSP
+sv23:     dd 0
+sv24:     dd 0
+dpl:      times 11 dw 0         ; the caller's extended error (5D0Ah)
+
 slots:    times NSLOT * S_size db 0
 
 ; ----------------------------------------------------------------------
-; INT 2Fh: AH=MPX_ID AL=0 is the installation check.  Answers AL=FFh,
-; BX:CX = 'VF','D1', ES = the resident segment.
+; INT 2Fh, AH=MPX_ID.  Every call returns with the caller's flags (IRET);
+; other calls are passed on with them too.
+;   AL=0  installation check: AL=FFh, BX:CX = 'VF','D1', ES = the
+;         resident segment.
+;   AL=1  insert: BL = a VFD drive (0 = A:), DS:SI = the image's full
+;         name (ASCIIZ, at most 127 characters).  Only recorded, with
+;         interrupts off, so it may be called from an interrupt handler
+;         (M5's chooser): the image goes in at the next safe point (see
+;         int21).  One at a time: asked again for the same drive before
+;         then, the later image wins.  AL=0 recorded, 1 not a VFD drive,
+;         2 name too long, 3 busy (another drive's insertion pending, or
+;         one going in now).
+;   AL=2  cancel: BL = a VFD drive; its pending insertion, if any, is
+;         dropped.  AL=0, or 1 not a VFD drive.  Also from an interrupt.
+;   AL=3  query: BL = a VFD drive.  AL=0, or 1 not a VFD drive; AH bit 0
+;         an insertion pending for it, bit 1 an image in it, bit 2 an
+;         insertion going in now (any drive), bit 3 the driver busy;
+;         BH = why its last insertion was refused (E_, 0 none); CX = the
+;         insertions carried out so far (any drive).
 
-int2f:  cmp ah, MPX_ID
+int2f:  pushf
+        cmp ah, MPX_ID
         jne .chain
+        cmp al, 3
+        ja .chain
+        popf
+        push di
+        push es
+        cld
         cmp al, 0
-        jne .chain
+        jne .slot
+        pop es
+        pop di
         mov al, 0FFh
         mov bx, 'VF'
         mov cx, 'D1'
         push cs
         pop es
         iret
-.chain: jmp far [cs:old2f]
+.chain: popf
+        jmp far [cs:old2f]
+.slot:  push cs                         ; DI = BL's slot
+        pop es
+        mov di, slots
+        push cx
+        mov cx, NSLOT
+.find:  cmp byte [es:di + S.order], 0
+        je .nexts
+        cmp [es:di + S.drive], bl
+        je .found
+.nexts: add di, S_size
+        loop .find
+        pop cx
+        mov al, 1
+        jmp .ret
+.found: pop cx
+        cmp al, 2
+        jb .insert
+        je .cancel
+        mov ah, [es:di + S.pending]     ; query
+        cmp byte [es:di + S.mounted], 0
+        je .q1
+        or ah, 2
+.q1:    cmp byte [es:inwork], 0
+        je .q2
+        or ah, 4
+.q2:    cmp byte [es:drvbusy], 0
+        je .q3
+        or ah, 8
+.q3:    mov bh, [es:di + S.reason]
+        mov cx, [es:inserts]
+        mov al, 0
+        jmp .ret
+.cancel:
+        call cancel
+        mov al, 0
+        jmp .ret
+.insert:
+        push bx
+        push cx
+        push si
+        mov bx, di
+        cli
+        mov al, 3                       ; another drive's is pending, or
+        cmp byte [es:inwork], 0         ; going in now
+        jne .busy
+        cmp byte [es:work], 0
+        je .free
+        cmp bx, [es:pslot]
+        jne .busy
+.free:  mov di, ppath
+        mov cx, 128
+.copy:  lodsb
+        stosb
+        test al, al
+        loopnz .copy
+        jz .ok
+        mov di, bx                      ; too long: nothing
+        call cancel
+        mov al, 2
+        jmp .busy
+.ok:    mov [es:pslot], bx
+        mov byte [es:bx + S.pending], 1
+        mov byte [es:work], 1
+        mov al, 0
+.busy:  pop si
+        pop cx
+        pop bx
+.ret:   pop es
+        pop di
+        iret
+
+; cancel: drop slot DI's (ES = CS) pending insertion, keeping work and
+; pslot in step; interrupts off meanwhile
+cancel: pushf
+        cli
+        cmp byte [es:di + S.pending], 0
+        je .r
+        mov byte [es:di + S.pending], 0
+        cmp di, [es:pslot]
+        jne .r
+        mov byte [es:work], 0
+.r:     popf
+        ret
 
 ; ----------------------------------------------------------------------
-; The block device driver.  BP = the unit's slot; SS = DS = CS.
+; INT 13h: counts the calls in progress, so that the safe point never
+; reads a host disk while a BIOS disk call is under way (an INT 21h made
+; from an interrupt handler that interrupted one).  The BIOS gets the
+; caller's flags.
+
+int13:  pushf
+        inc byte [cs:busy13]
+        popf
+        pushf
+        call far [cs:old13]
+        pushf
+        dec byte [cs:busy13]
+        popf
+        retf 2
+
+; ----------------------------------------------------------------------
+; INT 21h: the safe point.  An insertion (INT 2Fh AL=1, or VFD INSERT)
+; is carried out at the entry of the next INT 21h call made while DOS is
+; idle: InDOS and the critical error flag 0, no INT 13h call in
+; progress, VFD's driver not serving a request, no VFD command running,
+; not from inside the safe point.  There DOS may be called, as a TSR may
+; at the prompt: the image is opened and held in the resident PSP (D9)
+; and checked as MOUNT checks it (sharecheck, examine), and the drive
+; switches with "changed" for DOS's next media check.  No request of
+; the drive is in progress then, so none is ever split across images.
+; AH=59h is let through first, so that the extended error it reads is
+; the caller's.  DOS gets the caller's registers and flags, as they were.
+
+int21:  pushf
+        cmp byte [cs:work], 0
+        jne .maybe
+.chain: popf
+        jmp far [cs:old21]
+.maybe: cmp ah, 59h
+        je .chain
+        cmp byte [cs:inwork], 0
+        jne .chain
+        cmp byte [cs:cliact], 0
+        jne .chain
+        cmp byte [cs:busy13], 0
+        jne .chain
+        cmp byte [cs:drvbusy], 0        ; (INT 25h may leave InDOS 0)
+        jne .chain
+        push ds
+        push bx
+        lds bx, [cs:indos]
+        cmp word [bx - 1], 0            ; the critical error flag, InDOS
+        pop bx
+        pop ds
+        jne .chain
+        call safepoint
+        jmp .chain
+
+safepoint:
+        mov byte [cs:inwork], 1
+        mov [cs:spss], ss
+        mov [cs:spsp], sp
+        push cs                         ; the driver's stack: the driver
+        pop ss                          ; is not busy (above), and DOS
+        mov sp, stacktop                ; calls it for no host's file
+        sti
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        push bp
+        push ds
+        push es
+        push cs
+        pop ds
+        cld
+        mov ah, 59h                     ; the caller's extended error
+        xor bx, bx
+        push ds
+        int 21h
+        pop ds
+        mov [dpl], ax
+        mov [dpl + 2], bx
+        mov [dpl + 4], cx
+        mov [dpl + 10], di
+        mov [dpl + 14], es
+        xor ax, ax                      ; INT 23h, 24h: ours
+        mov es, ax
+        cli
+        mov ax, [es:23h * 4]
+        mov [sv23], ax
+        mov ax, [es:23h * 4 + 2]
+        mov [sv23 + 2], ax
+        mov ax, [es:24h * 4]
+        mov [sv24], ax
+        mov ax, [es:24h * 4 + 2]
+        mov [sv24 + 2], ax
+        mov word [es:23h * 4], rint23
+        mov [es:23h * 4 + 2], cs
+        mov word [es:24h * 4], rint24
+        mov [es:24h * 4 + 2], cs
+        sti
+        mov ah, 51h                     ; the caller's PSP; ours
+        int 21h
+        mov [spsp_psp], bx
+        mov bx, cs
+        mov ah, 50h
+        int 21h
+.again: mov byte [work], 0
+        mov bp, slots
+.slot:  cmp byte [bp + S.order], 0
+        je .next
+        cmp byte [bp + S.pending], 0
+        je .next
+        call insert
+.next:  add bp, S_size
+        cmp bp, slots + NSLOT * S_size
+        jb .slot
+        cmp byte [work], 0              ; one more came in meanwhile
+        jne .again
+        mov bx, [spsp_psp]
+        mov ah, 50h
+        int 21h
+        xor ax, ax
+        mov es, ax
+        cli
+        mov ax, [sv23]
+        mov [es:23h * 4], ax
+        mov ax, [sv23 + 2]
+        mov [es:23h * 4 + 2], ax
+        mov ax, [sv24]
+        mov [es:24h * 4], ax
+        mov ax, [sv24 + 2]
+        mov [es:24h * 4 + 2], ax
+        sti
+        mov dx, dpl                     ; the caller's extended error back
+        mov ax, 5D0Ah
+        int 21h
+        pop es
+        pop ds
+        pop bp
+        pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        cli
+        mov ss, [cs:spss]
+        mov sp, [cs:spsp]
+        mov byte [cs:inwork], 0
+        ret
+
+rint23: iret
+
+rint24: mov byte [cs:rcrit], 1
+        mov al, 3                       ; fail
+        test ah, 08h
+        jnz .r
+        mov al, 0                       ; ignore
+        test ah, 20h
+        jnz .r
+        mov al, 3
+.r:     iret
+
+; insert: slot BP's ppath goes in.  First, every handle DOS would not
+; close before (leaks) is closed: if one still will not, the insertion
+; is refused and the drive keeps its image (E_CLEANUP), so that no more
+; handles pile up.  Then the image in the drive comes out, so that a
+; refused one leaves the drive empty, never half switched; the new one
+; is opened, its sharing checked (sharecheck, as MOUNT does) and it is
+; examined; every handle no longer used (the probe's, if sharing let it
+; open; a refused image's; the old image's) is closed, or kept in leaks
+; if DOS will not: at most three, the table's size.  DS = SS = CS.
+insert:
+        push cs
+        pop es
+        mov di, bp
+        call cancel
+        call retry_leaks
+        jnc .clean
+        mov byte [bp + S.reason], E_CLEANUP
+        jmp .count
+.clean: cli
+        mov byte [bp + S.mounted], 0
+        mov byte [bp + S.changed], 1
+        mov si, ppath
+        lea di, [bp + S.imgpath]
+        mov cx, 64
+        rep movsw
+        sti
+        mov byte [rcrit], 0
+        mov ah, 0Dh                     ; DOS's FAT and directory on disk
+        int 21h
+        lea dx, [bp + S.imgpath]
+        mov ax, 3D20h                   ; held as MOUNT holds it (D9)
+        int 21h
+        jnc .opened
+        mov al, E_OPEN
+        jmp .refused
+.opened:
+        mov [handle], ax
+        lea dx, [bp + S.imgpath]
+        call sharecheck
+        jc .refclose
+        mov ax, cs
+        mov [vfdseg], ax
+        call examine
+        jc .refclose
+        call spotcheck
+        jc .refclose
+        mov al, E_CRIT
+        cmp byte [rcrit], 0
+        jne .refclose
+        mov byte [bp + S.reason], 0
+        mov ax, [handle]
+        cli
+        xchg ax, [bp + S.imghandle]
+        mov byte [bp + S.mounted], 1
+        mov byte [bp + S.changed], 1
+        sti
+        jmp .old
+.refclose:
+        push ax
+        mov bx, [handle]
+        call close_or_keep
+        pop ax
+.refused:
+        mov [bp + S.reason], al
+        mov ax, 0FFFFh
+        xchg ax, [bp + S.imghandle]
+.old:   mov bx, ax                      ; the image that was in the drive
+        call close_or_keep
+.count: inc word [inserts]
+        ret
+
+; close_or_keep: close handle BX (of the current PSP; FFFFh: none); if
+; DOS will not, keep it in a free entry of leaks.  Callers start with
+; the table empty and add at most NLEAK (see leaks); were it full all
+; the same, nothing is overwritten.
+close_or_keep:
+        cmp bx, 0FFFFh
+        je .r
+        mov ah, 3Eh
+        int 21h
+        jnc .r
+        mov si, leaks
+.find:  cmp word [si], 0FFFFh
+        je .keep
+        inc si
+        inc si
+        cmp si, leaks + NLEAK * 2
+        jb .find
+        ret
+.keep:  mov [si], bx
+.r:     ret
+
+; retry_leaks: close every handle in leaks (of the current PSP).  CF if
+; one still will not.
+retry_leaks:
+        mov si, leaks
+        mov cx, NLEAK
+        clc
+        pushf
+.l:     mov bx, [si]
+        cmp bx, 0FFFFh
+        je .n
+        mov ah, 3Eh
+        push cx
+        int 21h
+        pop cx
+        jc .still
+        mov word [si], 0FFFFh
+        jmp .n
+.still: popf
+        stc
+        pushf
+.n:     inc si
+        inc si
+        loop .l
+        popf
+        ret
+
+; sharecheck: is file sharing enforced, for the image open as handle,
+; whose name is DS:DX?  SHARE must say it is installed, and a second
+; open of the image, denying all, must be refused while the handle is
+; open, as a sharing violation (extended error 20h) and not for any
+; other reason; nothing is written.  The extended error is first set to
+; a known one (6, closing handle FFFFh), so that a refusal DOS did not
+; make cannot inherit an old 20h.  MOUNT (D9) and every insertion.  CF
+; and AL = E_NOSHARE or E_NOPROBE.
+sharecheck:
+        push dx
+        mov ax, 1000h                   ; SHARE's installation check
+        int 2Fh
+        pop dx
+        cmp al, 0FFh
+        jne .noshare
+        push dx
+        mov bx, 0FFFFh
+        mov ah, 3Eh
+        int 21h
+        pop dx
+        mov ax, 3D10h
+        int 21h
+        jc .refused
+        mov bx, ax                      ; not refused: no sharing
+        call close_or_keep
+.noshare:
+        mov al, E_NOSHARE
+        stc
+        ret
+.refused:
+        push ds
+        push bp
+        mov ah, 59h                     ; why?
+        xor bx, bx
+        int 21h
+        pop bp
+        pop ds
+        cmp ax, 20h                     ; a sharing violation
+        je .ok
+        mov al, E_NOPROBE
+        stc
+        ret
+.ok:    clc
+        ret
 
 strategy:
         mov [cs:reqptr], bx
@@ -152,6 +667,7 @@ strategy:
 interrupt:
         pushf
         cli
+        mov byte [cs:drvbusy], 1        ; no safe point inside a request
         mov [cs:savess], ss
         mov [cs:savesp], sp
         push cs
@@ -307,6 +823,7 @@ interrupt:
         cli
         mov ss, [cs:savess]
         mov sp, [cs:savesp]
+        mov byte [cs:drvbusy], 0
         popf
         retf
 
@@ -460,6 +977,560 @@ host_read:
         stc
         ret
 
+; ----------------------------------------------------------------------
+; examine: the image open as handle (in the current PSP), for slot BP:
+; its SFT, its host drive, its size and BPB, and its extents, into the
+; slot.  MOUNT runs it at the prompt (with vfdseg the resident copy's
+; segment, or 0), and the safe point for an insertion.  DS = SS = CS,
+; S.drive and S.dpbdrv set.  CF and AL = an E_ code if refused.
+
+examine:
+        mov bx, [handle]
+        mov ax, 1220h                   ; the file's SFT entry
+        int 2Fh
+        jc .nosft
+        mov bl, [es:di]
+        xor bh, bh
+        mov ax, 1216h
+        int 2Fh
+        jnc .gotsft
+.nosft: mov al, E_NOSFT
+        jmp .err
+.gotsft:
+        mov al, E_NOTLOCAL
+        test word [es:di + 5], 8080h    ; sf_flags: remote, or a device
+        jnz .err
+        mov al, [es:di + 5]
+        and al, 3Fh
+        mov [bp + S.hostdrv], al
+        cmp al, [bp + S.drive]
+        mov al, E_SELFHOST
+        je .err
+        mov ax, [es:di + 0Bh]           ; sf_firclus
+        mov [firclus], ax
+        mov ax, [es:di + 11h]           ; sf_size
+        mov [fsize], ax
+        mov ax, [es:di + 13h]
+        mov [fsize + 2], ax
+        les si, [es:di + 7]             ; sf_devptr: the host's DPB
+        mov [bp + S.hostdpb], si
+        mov [bp + S.hostdpb + 2], es
+        ; not on any VFD drive, under any letter (SUBST, JOIN): reading
+        ; it would call VFD's driver from inside itself, and a change or
+        ; eject of that drive would pull it from under this one
+        mov ax, [vfdseg]
+        test ax, ax
+        jz .notvfd
+        mov bx, [bp + S.dpbdrv]
+        cmp word [es:si + bx], devhdr
+        jne .notvfd
+        cmp [es:si + bx + 2], ax
+        jne .notvfd
+        mov al, E_ONVFD
+        jmp .err
+.notvfd:
+        call image_geometry
+        jc .ret
+        ; the host drive, from its DPB
+        les si, [bp + S.hostdpb]
+        mov al, E_SECSIZE
+        cmp word [es:si + 2], 512
+        jne .err
+        mov al, [es:si + 1]
+        mov [bp + S.hostunit], al
+        mov al, [es:si + 4]
+        inc al
+        xor ah, ah
+        mov [spc], ax
+        mov al, [es:si + 5]
+        mov [shift], al
+        mov ax, [es:si + 6]
+        mov [firstfat], ax
+        mov ax, [es:si + 0Bh]
+        mov [firstsec], ax
+        mov ax, [es:si + 0Dh]
+        mov [maxclus], ax
+        mov al, [es:si + 8]             ; FATs
+        mov [nfats], al
+        mov ax, [es:si + 0Fh]           ; sectors a FAT: a word from DOS 4,
+        cmp word [bp + S.dpbdrv], 13h   ; a byte before
+        je .fatw
+        xor ah, ah
+.fatw:  mov [fatsecs], ax
+        jmp find_extents
+.err:   stc
+.ret:   ret
+
+; ----------------------------------------------------------------------
+; image_geometry: check the image's size and take its BPB.  The size
+; must be a standard floppy's.  A boot sector with a BPB (512 bytes a
+; sector) must agree with that size, be self-consistent and have the
+; format's geometry, and is used; a contradictory or damaged one is
+; refused.  A boot sector with no BPB is accepted only for the DOS 1
+; formats (160K, 180K, 320K, 360K) whose first FAT byte is the format's
+; media byte, followed by FFh FFh; their standard BPB is used.  The
+; sectors are read through DOS, into buf0.  CF and AL = an E_ code.
+
+image_geometry:
+        push cs
+        pop es
+        mov al, E_BADSIZE
+        test word [fsize], 01FFh
+        jnz .err
+        mov ax, [fsize]                 ; sectors = size / 512
+        mov dx, [fsize + 2]
+        mov cx, 9
+.div:   shr dx, 1
+        rcr ax, 1
+        loop .div
+        test dx, dx
+        jnz .badsize
+        mov [bp + S.imgsecs], ax
+        mov si, formats
+.find:  cmp word [si + 8], 0            ; total sectors in the table BPB
+        je .badsize
+        cmp ax, [si + 8]
+        je .found
+        add si, 25
+        jmp .find
+.found: mov [stdbpb], si
+        call read0                      ; the boot sector
+        jc .badsize
+        mov si, buf0 + 0Bh
+        cmp word [si], 512              ; a BPB, by its bytes per sector
+        jne .nobpb
+        mov al, [si + 2]                ; sectors per cluster: 1, 2, ... 128
+        test al, al
+        jz .badbpb
+        mov ah, al
+        dec ah
+        test al, ah
+        jnz .badbpb
+        cmp word [si + 3], 0            ; reserved sectors
+        je .badbpb
+        mov al, [si + 5]                ; FATs: 1 or 2
+        dec al
+        cmp al, 1
+        ja .badbpb
+        mov ax, [si + 6]                ; root entries: whole sectors
+        test ax, ax
+        jz .badbpb
+        test ax, 0Fh
+        jnz .badbpb
+        mov ax, [bp + S.imgsecs]
+        cmp [si + 8], ax                ; total sectors: the image's
+        jne .badbpb
+        mov al, [si + 0Ah]              ; media: F0h, or F8h to FFh
+        cmp al, 0F0h
+        je .media
+        cmp al, 0F8h
+        jb .badbpb
+.media:
+        mov ax, [si + 0Bh]              ; FAT sectors
+        test ax, ax
+        jz .badbpb
+        ; reserved + FATs * FAT sectors + root sectors < total
+        mov cl, [si + 5]
+        xor ch, ch
+        mul cx
+        test dx, dx
+        jnz .badbpb
+        add ax, [si + 3]
+        jc .badbpb
+        mov dx, [si + 6]
+        mov cl, 4
+        shr dx, cl                      ; root sectors = entries / 16
+        add ax, dx
+        jc .badbpb
+        cmp ax, [bp + S.imgsecs]
+        jae .badbpb
+        ; the data clusters: FAT12's, as every floppy's, so at most
+        ; 4084, and the FAT must have an entry for each, and the two
+        ; reserved ones
+        neg ax
+        add ax, [bp + S.imgsecs]        ; data sectors
+        xor dx, dx
+        mov cl, [si + 2]
+        xor ch, ch
+        div cx
+        test ax, ax
+        jz .badbpb
+        cmp ax, 4084
+        ja .badbpb
+        add ax, 2                       ; entries
+        mov dx, ax                      ; bytes = entries * 1.5, up
+        inc dx
+        shr dx, 1
+        add ax, dx
+        add ax, 511
+        mov cl, 9
+        shr ax, cl
+        cmp ax, [si + 0Bh]
+        ja .badbpb
+        mov di, [stdbpb]                ; the geometry: the format's own
+        mov ax, [si + 0Dh]              ; sectors a track
+        cmp ax, [di + 13]
+        jne .badbpb
+        mov ax, [si + 0Fh]              ; heads
+        cmp ax, [di + 15]
+        jne .badbpb
+        lea di, [bp + S.bpb]
+        mov cx, 25
+        rep movsb
+        xor ax, ax                      ; hidden sectors 0, no big total
+        mov [bp + S.bpb + 17], ax
+        mov [bp + S.bpb + 19], ax
+        mov [bp + S.bpb + 21], ax
+        mov [bp + S.bpb + 23], ax
+        clc
+        ret
+.nobpb: mov si, [stdbpb]
+        cmp word [si + 8], 720          ; DOS 1 formats: up to 360K
+        ja .badnobpb
+        mov ax, 1                       ; the first FAT sector
+        call read0n
+        jc .badsize
+        mov si, [stdbpb]
+        mov al, [si + 10]               ; FAT starts media, FFh, FFh
+        cmp [buf0], al
+        jne .badnobpb
+        cmp word [buf0 + 1], 0FFFFh
+        jne .badnobpb
+        lea di, [bp + S.bpb]
+        mov cx, 25
+        rep movsb
+        clc
+        ret
+.badsize:
+        mov al, E_BADSIZE
+        jmp .err
+.badbpb:
+        mov al, E_BADBPB
+        jmp .err
+.badnobpb:
+        mov al, E_NOBPB
+.err:   stc
+        ret
+
+; read0: image sector AX (read0 alone: sector 0) to buf0, through DOS.
+; CF on failure.  The FAT cache no longer holds buf0.
+read0:  xor ax, ax
+read0n: mov word [cache0], 0FFFFh
+        push si
+        mov dx, buf0
+        call readdos
+        pop si
+        ret
+
+; readdos: image sector AX to DS:DX, through DOS (handle).  CF on
+; failure, or a short read.
+readdos:
+        push dx
+        mov dx, ax                      ; byte offset: CX:DX = AX * 512
+        mov cl, 9
+        shl dx, cl
+        mov cl, 7
+        shr ax, cl
+        mov cx, ax
+        mov bx, [handle]
+        mov ax, 4200h
+        int 21h
+        pop dx
+        jc .r
+        mov bx, [handle]
+        mov cx, 512
+        mov ah, 3Fh
+        int 21h
+        jc .r
+        cmp ax, 512
+        je .r                           ; equal: CF clear
+        stc
+.r:     ret
+
+; ----------------------------------------------------------------------
+; find_extents: follow the file's cluster chain in the host's FAT and
+; record the host sectors that hold the image's sectors, into slot BP.
+; The whole chain is checked, since DOS and VFD would agree on a damaged
+; one and a compare could not tell: every cluster in it is a data
+; cluster of the volume (the special values, free 0, reserved 1 and
+; FFF0h-FFF6h, and bad FFF7h, are told apart before the range is
+; checked), none comes twice (its first sector is in no extent so far),
+; it ends (FFF8h-FFFFh) exactly after the clusters the file's size
+; needs, and every copy of the FAT says the same of each.  CF and AL =
+; an E_ code.
+
+find_extents:
+        mov word [bp + S.nextent], 0
+        mov word [cache0], 0FFFFh
+        mov word [cache1], 0FFFFh
+        mov ax, [bp + S.imgsecs]
+        mov [need], ax
+        mov ax, [firclus]
+.next:  cmp ax, 0FFF0h                  ; reserved, bad, or an early end
+        jae .bad
+        cmp ax, 2                       ; free, or reserved
+        jb .bad
+        cmp ax, [maxclus]
+        ja .bad
+        mov [clus], ax
+        ; host sector = firstsec + (cluster - 2) << shift
+        sub ax, 2
+        xor dx, dx
+        mov cl, [shift]
+        xor ch, ch
+        jcxz .noshift
+.sh:    shl ax, 1
+        rcl dx, 1
+        loop .sh
+.noshift:
+        add ax, [firstsec]
+        adc dx, 0
+        lea si, [bp + S.extents]        ; seen before: a loop
+        mov cx, [bp + S.nextent]
+.dup:   jcxz .new1
+        mov bx, ax
+        mov di, dx
+        sub bx, [si]
+        sbb di, [si + 2]
+        jnz .dnext
+        cmp bx, [si + 4]
+        jb .bad
+.dnext: add si, 6
+        loop .dup
+.new1:  mov cx, [spc]                   ; sectors of this cluster we need
+        cmp cx, [need]
+        jbe .take
+        mov cx, [need]
+.take:  sub [need], cx
+        ; extend the last extent (SI, after the loop), or start one
+        cmp word [bp + S.nextent], 0
+        je .new
+        sub si, 6
+        mov bx, [si]
+        mov di, [si + 2]
+        add bx, [si + 4]
+        adc di, 0
+        cmp bx, ax
+        jne .new
+        cmp di, dx
+        jne .new
+        add [si + 4], cx
+        jmp .more
+.new:   mov bx, [bp + S.nextent]
+        cmp bx, MAXEXT
+        jb .room
+        mov al, E_FRAG
+        stc
+        ret
+.room:  mov si, bx
+        shl si, 1
+        add si, bx
+        shl si, 1
+        lea si, [bp + si + S.extents]
+        mov [si], ax
+        mov [si + 2], dx
+        mov [si + 4], cx
+        inc word [bp + S.nextent]
+.more:  mov ax, [clus]
+        call fat_next
+        jc .ret
+        cmp word [need], 0
+        jne .next
+        cmp ax, 0FFF8h                  ; the end, and no more
+        jb .bad
+        clc
+.ret:   ret
+.bad:   mov al, E_CHAIN
+        stc
+        ret
+
+; fat_next: AX = cluster -> AX = the next one in the host's FAT, the
+; same in every copy of it (each entry compared exactly); FAT12's
+; special values as FAT16's.  The first FAT is cached in buf0, the
+; others in buf1.  CF and AL = E_.
+fat_next:
+        mov [fnclus], ax
+        mov bx, ax
+        cmp word [maxclus], 0FF5h
+        ja .fat16
+        shr bx, 1                       ; FAT12: offset = 1.5 * cluster
+        add bx, ax
+        mov dx, bx
+        mov cl, 9
+        shr dx, cl
+        and bx, 01FFh
+        jmp .read
+.fat16: mov dl, ah                      ; offset = 2 * cluster
+        xor dh, dh
+        xor bh, bh
+        shl bx, 1
+.read:  mov [fnoff], bx
+        mov [fnsec], dx
+        mov ax, dx
+        add ax, [firstfat]
+        mov si, cache0
+        mov di, buf0
+        call fat_entry
+        jc .ret
+        mov [fnval], dx
+        mov cx, 1
+.copy:  cmp cl, [nfats]
+        jae .same
+        mov ax, [fatsecs]
+        mul cx
+        add ax, [fnsec]
+        add ax, [firstfat]
+        push cx
+        mov si, cache1
+        mov di, buf1
+        call fat_entry
+        pop cx
+        jc .ret
+        cmp dx, [fnval]
+        jne .differ
+        inc cx
+        jmp .copy
+.same:  mov ax, [fnval]
+        clc
+.ret:   ret
+.differ:
+        mov al, E_FATCOPIES
+        stc
+        ret
+
+; fat_entry: the entry for cluster fnclus at offset fnoff of host sector
+; AX (a FAT12 entry at offset 511 goes on in the next sector), through
+; the 512-byte buffer DI whose host sector is cached in [SI] -> DX.  CF
+; and AL = E_READFAT.
+fat_entry:
+        call fat_load
+        jc .r
+        mov bx, [fnoff]
+        mov dl, [di + bx]
+        cmp bx, 511
+        jb .one
+        inc ax
+        call fat_load
+        jc .r
+        mov dh, [di]
+        jmp .val
+.one:   mov dh, [di + bx + 1]
+.val:   cmp word [maxclus], 0FF5h
+        ja .got
+        test byte [fnclus], 1
+        jz .even
+        mov cl, 4
+        shr dx, cl
+        jmp .f12
+.even:  and dx, 0FFFh
+.f12:   cmp dx, 0FF0h
+        jb .got
+        or dx, 0F000h                   ; FAT12's special values as FAT16's
+.got:   clc
+.r:     ret
+
+; fat_load: host sector AX into buffer DI, unless [SI] says it is there
+fat_load:
+        cmp ax, [si]
+        je .ok
+        mov [si], ax
+        push ax
+        push dx
+        push cx
+        xor dx, dx
+        mov cx, 1
+        push cs
+        pop es
+        call host_read
+        pop cx
+        pop dx
+        pop ax
+        jnc .ok
+        mov word [si], 0FFFFh
+        mov al, E_READFAT
+        stc
+        ret
+.ok:    clc
+        ret
+
+; ----------------------------------------------------------------------
+; spotcheck: the first sector of every extent of slot BP, read through
+; DOS (handle) and through the extent, must be the same.  MOUNT compares
+; every sector (verify); an insertion, which must be quick, this.  CF and
+; AL = an E_ code.
+
+spotcheck:
+        lea si, [bp + S.extents]
+        mov cx, [bp + S.nextent]
+        mov word [xsec], 0
+.loop:  jcxz .ok
+        push cx
+        push si
+        mov ax, [xsec]
+        mov dx, buf1
+        call readdos
+        jc .rerr
+        pop si
+        push si
+        mov ax, [si]
+        mov dx, [si + 2]
+        mov word [cache0], 0FFFFh
+        mov word [cache1], 0FFFFh
+        mov cx, 1
+        push cs
+        pop es
+        mov di, buf0
+        call host_read                  ; through the extent
+        jc .rerr
+        mov si, buf0                    ; and through DOS (buf1): the same
+        mov di, buf1
+        mov cx, 256
+        repe cmpsw
+        pop si
+        pop cx
+        jne .differ
+        mov ax, [si + 4]
+        add [xsec], ax
+        add si, 6
+        dec cx
+        jmp .loop
+.ok:    clc
+        ret
+.rerr:  pop si
+        pop cx
+        mov al, E_READIMG
+        stc
+        ret
+.differ:
+        mov al, E_DIFFER
+        stc
+        ret
+
+; the standard formats, as BPBs: the sizes an image may have
+%macro fmt 9
+        dw 512
+        db %1
+        dw 1
+        db 2
+        dw %2, %3
+        db %4
+        dw %5, %6, %7
+        dd 0, 0
+%endmacro
+formats:
+        fmt 1,  64,  320, 0FEh, 1,  8, 1, 0, 0  ; 160K
+        fmt 1,  64,  360, 0FCh, 2,  9, 1, 0, 0  ; 180K
+        fmt 2, 112,  640, 0FFh, 1,  8, 2, 0, 0  ; 320K
+        fmt 2, 112,  720, 0FDh, 2,  9, 2, 0, 0  ; 360K
+        fmt 2, 112, 1440, 0F9h, 3,  9, 2, 0, 0  ; 720K
+        fmt 1, 224, 2400, 0F9h, 7, 15, 2, 0, 0  ; 1.2M
+        fmt 1, 224, 2880, 0F0h, 9, 18, 2, 0, 0  ; 1.44M
+        fmt 2, 240, 5760, 0F0h, 9, 36, 2, 0, 0  ; 2.88M
+        dw 0, 0, 0, 0, 0                ; the end: total sectors 0
+
+buf0:     times 512 db 0            ; the first FAT, the boot sector
+buf1:     times 512 db 0            ; the other FATs; the spot check
+
           align 2
           times 512 db 0                ; the driver's stack
 stacktop:
@@ -535,6 +1606,9 @@ main:
         mov di, s_unload
         call streq
         je cmd_unload
+        mov di, s_insert
+        call streq
+        je cmd_insert
         mov dx, m_badcmd
         jmp usage_error
 
@@ -579,7 +1653,11 @@ fail:   push dx
         mov al, 2
         jmp exit
 
-exit:   mov ah, 4Ch
+exit:   mov cx, [actseg]                ; a VFD command no longer runs
+        jcxz .x
+        mov es, cx
+        mov byte [es:cliact], 0
+.x:     mov ah, 4Ch
         int 21h
 
 ; ----------------------------------------------------------------------
@@ -630,6 +1708,8 @@ find_resident:
         jne .no
         cmp cx, 'D1'
         jne .no
+        mov byte [es:cliact], 1         ; no safe point in a VFD command
+        mov [actseg], es
         clc
         ret
 .no:    push cs
@@ -766,125 +1846,34 @@ cmd_mount:
 .opened:
         mov [handle], ax
 
-        ; is sharing enforced?  SHARE must say it is installed, and a
-        ; second open of the image, denying all, must be refused while
-        ; our handle is open, as a sharing violation (extended error
-        ; 20h) and not for any other reason.  Nothing is written.
-        mov ax, 1000h                   ; SHARE's installation check
-        int 2Fh
-        cmp al, 0FFh
-        je .shinst
-        mov dx, m_noshare
-        jmp fail_close
-.shinst:
-        mov bx, 0FFFFh                  ; a known extended error first
-        mov ah, 3Eh                     ; (6, invalid handle), so that a
-        int 21h                         ; refusal DOS did not make shows
+        ; is sharing enforced (D9)?  The same check every insertion
+        ; makes (sharecheck)
+        mov bp, stg
         mov dx, imgpath
-        mov ax, 3D10h
-        int 21h
-        jc .shared
-        mov bx, ax                      ; it was not refused: no SHARE
-        mov ah, 3Eh
-        int 21h
-        mov dx, m_noshare
-        jmp fail_close
-.shared:
-        push ds
-        mov ah, 59h                     ; why?
-        xor bx, bx
-        int 21h
-        pop ds
-        cmp ax, 20h                     ; a sharing violation
-        je .sft
-        mov dx, m_noprobe
+        call sharecheck
+        jnc .sft
+        call errmsg
         jmp fail_close
 
-        ; the file's system file table entry
-.sft:   mov bx, [handle]
-        mov ax, 1220h
-        int 2Fh
-        jc .nosft
-        mov bl, [es:di]
-        xor bh, bh
-        mov ax, 1216h
-        int 2Fh
-        jnc .gotsft
-.nosft: mov dx, m_nosft
-        jmp fail_close
-.gotsft:
-        mov ax, [es:di + 5]             ; sf_flags
-        test ax, 8080h                  ; remote, or a device
-        jz .local
-        mov dx, m_notlocal
-        jmp fail_close
-.local: and al, 3Fh
-        mov [hostdrv], al
-        cmp al, [drive]
-        jne .other
-        mov dx, m_selfhost
-        jmp fail_close
-.other: mov ax, [es:di + 0Bh]           ; sf_firclus
-        mov [firclus], ax
-        mov ax, [es:di + 11h]           ; sf_size
-        mov dx, [es:di + 13h]
-        mov [fsize], ax
-        mov [fsize + 2], dx
-        les si, [es:di + 7]             ; sf_devptr: the host's DPB
-        mov [hostdpb], si
-        mov [hostdpb + 2], es
-
-        ; not on any VFD drive, under any letter (SUBST, JOIN): reading
-        ; it would call VFD's driver from inside itself, and a change
-        ; or eject of that drive would pull it from under this one
-        call find_resident
-        jc .notvfd
+        ; the file's SFT entry, host drive, size, BPB and extents
+.sft:   call find_resident              ; (no image on a VFD drive)
         mov ax, es
-        les si, [hostdpb]
-        mov bx, [drvoff]
-        cmp word [es:si + bx], devhdr
-        jne .notvfd
-        cmp [es:si + bx + 2], ax
-        jne .notvfd
-        mov dx, m_onvfd
-        jmp fail_close
-.notvfd:
-        ; the image: its size, then its BPB
-        call image_geometry
-
-        ; the host drive, from its DPB
-        les si, [hostdpb]
-        cmp word [es:si + 2], 512
-        je .s512
-        mov dx, m_secsize
-        jmp fail_close
-.s512:  mov al, [es:si + 1]
-        mov [hostunit], al
-        mov al, [es:si + 4]
-        inc al
-        xor ah, ah
-        mov [spc], ax
-        mov al, [es:si + 5]
-        mov [shift], al
-        mov ax, [es:si + 6]
-        mov [firstfat], ax
-        mov ax, [es:si + 0Bh]
-        mov [firstsec], ax
-        mov ax, [es:si + 0Dh]
-        mov [maxclus], ax
-        mov al, [es:si + 8]             ; FATs
-        mov [nfats], al
-        mov ax, [es:si + 0Fh]           ; sectors a FAT: a word from DOS 4,
-        cmp word [drvoff], 13h          ; a byte before
-        je .fatw
-        xor ah, ah
-.fatw:  mov [fatsecs], ax
-        mov ax, [drvoff]
-        mov [dpbdrv], ax
+        jnc .vseg
+        xor ax, ax
+.vseg:  mov [vfdseg], ax
         push cs
         pop es
-        mov bp, stg                     ; img_read's and host_read's slot
-        call find_extents
+        mov ax, [drvoff]
+        mov [dpbdrv], ax
+        mov bp, stg                     ; examine's and img_read's slot
+        call examine
+        jnc .examined
+        call errmsg
+        cmp al, E_NOPROBE
+        ja .exnamed
+        jmp fail_close
+.exnamed: jmp fail_name_close
+.examined:
         call verify
         call crit_check                 ; nothing above was ignored
 
@@ -917,6 +1906,11 @@ cmd_mount:
 
         ; a drive VFD serves: change the image in it
 .same:  mov [rslot], bx
+        call release_leaks              ; handles kept from before first:
+        jnc .noleak                     ; none may pile up
+        mov dx, m_oldopen
+        jmp fail_close
+.noleak:
         call res_open                   ; the resident copy's own handle
         jnc .resopen
         mov dx, m_noopen
@@ -928,9 +1922,15 @@ cmd_mount:
         cmp byte [criterr], 0           ; the new handle goes again, and
         je .commit                      ; the old image stays
         mov bx, [imghandle]
-        call res_close
+        call keep_res
         call crit_check
 .commit:
+        push ds                         ; no insertion of its own pending
+        mov bl, [drive]
+        mov ax, MPX_ID << 8 | 2
+        int 2Fh
+        pop ds
+        mov es, [rseg]
         mov di, [rslot]
         mov bx, [es:di + S.imghandle]   ; the old image's handle
         mov si, stg
@@ -938,9 +1938,11 @@ cmd_mount:
         cli
         rep movsb
         sti
-        call res_close                  ; closed only now: no gap
+        call keep_res                   ; closed only now: no gap
+        jnc .oldclosed
         mov dx, m_closeold
-        jc .oldbad
+        jmp .oldbad
+.oldclosed:
         mov dx, m_critold
         cmp byte [criterr], 0
         je .oldok
@@ -980,6 +1982,11 @@ attach:
         call attach_check
         call attach_prepare
         mov es, [rseg]
+        call release_leaks              ; handles kept from before first
+        jnc .noleak
+        mov dx, m_oldopen
+        jmp fail_close
+.noleak:
         call res_open
         jnc .opened
         mov dx, m_noopen
@@ -988,10 +1995,10 @@ attach:
         mov [imghandle], ax
         mov ah, 0Dh
         int 21h
-        cmp byte [criterr], 0
-        je .copy
+        cmp byte [criterr], 0           ; the slot is not taken, DOS's
+        je .copy                        ; tables are untouched
         mov bx, [imghandle]
-        call res_close
+        call keep_res
         call crit_check
 .copy:  mov si, stg                     ; the whole slot, then DOS's tables
         mov di, [rslot]
@@ -1009,15 +2016,33 @@ attach:
 install:
         call attach_check
         call attach_prepare
+        mov ah, 34h                     ; InDOS, for the safe point
+        int 21h
+        mov [indos], bx
+        mov [indos + 2], es
         mov ax, 3500h + 2Fh
         int 21h
         mov [old2f], bx
         mov [old2f + 2], es
+        mov ax, 3500h + 21h
+        int 21h
+        mov [old21], bx
+        mov [old21 + 2], es
+        mov ax, 3500h + 13h
+        int 21h
+        mov [old13], bx
+        mov [old13 + 2], es
         cli
         call attach_commit
         sti
         mov dx, int2f
         mov ax, 2500h + 2Fh
+        int 21h
+        mov dx, int13
+        mov ax, 2500h + 13h
+        int 21h
+        mov dx, int21                   ; last: nothing pending before
+        mov ax, 2500h + 21h
         int 21h
 
         call mounted_line
@@ -1396,153 +2421,14 @@ fail_name:
         mov al, 2
         jmp exit
 
-; ----------------------------------------------------------------------
-; image_geometry: check the image's size and take its BPB.  The size
-; must be a standard floppy's.  A boot sector with a BPB (512 bytes a
-; sector) must agree with that size and be self-consistent, and is
-; used; a contradictory or damaged one is refused.  A boot sector with
-; no BPB is accepted only for the DOS 1 formats (160K, 180K, 320K,
-; 360K) whose first FAT byte is the format's media byte, followed by
-; FFh FFh; their standard BPB is used.
-
-image_geometry:
-        push cs
-        pop es
-        test word [fsize], 01FFh
-        jnz .badsize
-        mov ax, [fsize]                 ; sectors = size / 512
-        mov dx, [fsize + 2]
-        mov cx, 9
-.div:   shr dx, 1
-        rcr ax, 1
-        loop .div
-        test dx, dx
-        jnz .badsize
-        mov [imgsecs], ax
-        mov si, formats
-.find:  cmp word [si + 8], 0            ; total sectors in the table BPB
-        je .badsize
-        cmp ax, [si + 8]
-        je .found
-        add si, 25
-        jmp .find
-.found: mov [stdbpb], si
-        ; the boot sector and the first FAT sector
-        mov bx, [handle]
-        mov dx, bootbuf
-        mov cx, 1024
-        mov ah, 3Fh
-        int 21h
-        jc .badsize
-        cmp ax, 1024
-        jne .badsize
-        mov si, bootbuf + 0Bh
-        cmp word [si], 512              ; a BPB, by its bytes per sector
-        jne .nobpb
-        mov al, [si + 2]                ; sectors per cluster: 1, 2, ... 128
-        test al, al
-        jz .badbpb
-        mov ah, al
-        dec ah
-        test al, ah
-        jnz .badbpb
-        cmp word [si + 3], 0            ; reserved sectors
-        je .badbpb
-        mov al, [si + 5]                ; FATs: 1 or 2
-        dec al
-        cmp al, 1
-        ja .badbpb
-        mov ax, [si + 6]                ; root entries: whole sectors
-        test ax, ax
-        jz .badbpb
-        test ax, 0Fh
-        jnz .badbpb
-        mov ax, [imgsecs]
-        cmp [si + 8], ax                ; total sectors: the image's
-        jne .badbpb
-        mov al, [si + 0Ah]              ; media: F0h, or F8h to FFh
-        cmp al, 0F0h
-        je .media
-        cmp al, 0F8h
-        jb .badbpb
-.media:
-        mov ax, [si + 0Bh]              ; FAT sectors
-        test ax, ax
-        jz .badbpb
-        ; reserved + FATs * FAT sectors + root sectors < total
-        mov cl, [si + 5]
-        xor ch, ch
-        mul cx
-        test dx, dx
-        jnz .badbpb
-        add ax, [si + 3]
-        jc .badbpb
-        mov dx, [si + 6]
-        mov cl, 4
-        shr dx, cl                      ; root sectors = entries / 16
-        add ax, dx
-        jc .badbpb
-        cmp ax, [imgsecs]
-        jae .badbpb
-        ; the data clusters: FAT12's, as every floppy's, so at most
-        ; 4084, and the FAT must have an entry for each, and the two
-        ; reserved ones
-        neg ax
-        add ax, [imgsecs]               ; data sectors
-        xor dx, dx
-        mov cl, [si + 2]
-        xor ch, ch
-        div cx
-        test ax, ax
-        jz .badbpb
-        cmp ax, 4084
-        ja .badbpb
-        add ax, 2                       ; entries
-        mov dx, ax                      ; bytes = entries * 1.5, up
-        inc dx
-        shr dx, 1
-        add ax, dx
-        add ax, 511
-        mov cl, 9
-        shr ax, cl
-        cmp ax, [si + 0Bh]
-        ja .badbpb
-        mov di, [stdbpb]                ; the geometry: the format's own
-        mov ax, [si + 0Dh]              ; sectors a track
-        cmp ax, [di + 13]
-        jne .badbpb
-        mov ax, [si + 0Fh]              ; heads
-        cmp ax, [di + 15]
-        jne .badbpb
-        mov di, bpb
-        mov cx, 25
-        rep movsb
-        mov word [bpb + 17], 0          ; hidden sectors 0, no big total
-        mov word [bpb + 19], 0
-        mov word [bpb + 21], 0
-        mov word [bpb + 23], 0
+; errmsg: AL = an E_ code -> DX = its message
+errmsg: push bx
+        mov bl, al
+        xor bh, bh
+        shl bx, 1
+        mov dx, [errmsgs - 2 + bx]
+        pop bx
         ret
-.nobpb: mov si, [stdbpb]
-        cmp word [si + 8], 720          ; DOS 1 formats: up to 360K
-        ja .badnobpb
-        mov al, [si + 10]               ; FAT starts media, FFh, FFh
-        cmp [bootbuf + 512], al
-        jne .badnobpb
-        cmp word [bootbuf + 513], 0FFFFh
-        jne .badnobpb
-        mov di, bpb
-        mov cx, 25
-        rep movsb
-        ret
-.badsize:
-        mov dx, m_badsize
-        jmp fail_name_close
-.badbpb:
-        mov dx, m_badbpb
-        jmp fail_name_close
-.badnobpb:
-        mov dx, m_nobpb
-        jmp fail_name_close
 
 fail_name_close:
         push dx
@@ -1551,185 +2437,6 @@ fail_name_close:
         int 21h
         pop dx
         jmp fail_name
-
-; ----------------------------------------------------------------------
-; find_extents: follow the file's cluster chain in the host's FAT and
-; record the host sectors that hold the image's imgsecs sectors.  The
-; whole chain is checked, since DOS and VFD would agree on a damaged
-; one and verify could not tell: every cluster in it is a data cluster
-; of the volume (the special values, free 0, reserved 1 and FFF0h-FFF6h,
-; and bad FFF7h, are told apart before the range is checked), none
-; comes twice, it ends (FFF8h-FFFFh) exactly after the clusters the
-; file's size needs, and every copy of the FAT says the same of each.
-
-find_extents:
-        mov word [nextent], 0
-        mov word [fatcache], 0FFFFh
-        mov word [fatcache2], 0FFFFh
-        mov di, seen                    ; no cluster seen yet
-        mov cx, 4096
-        xor ax, ax
-        rep stosw
-        mov ax, [imgsecs]
-        mov [need], ax
-        mov ax, [firclus]
-.next:  cmp ax, 0FFF0h                  ; reserved, bad, or an early end
-        jae .bad
-        cmp ax, 2                       ; free, or reserved
-        jb .bad
-        cmp ax, [maxclus]
-        ja .bad
-        mov [clus], ax
-        mov bx, ax                      ; seen before: a loop
-        mov cl, 3
-        shr bx, cl
-        mov cl, al
-        and cl, 7
-        mov ch, 1
-        shl ch, cl
-        test [seen + bx], ch
-        jnz .bad
-        or [seen + bx], ch
-        ; host sector = firstsec + (cluster - 2) << shift
-        sub ax, 2
-        xor dx, dx
-        mov cl, [shift]
-        xor ch, ch
-        jcxz .noshift
-.sh:    shl ax, 1
-        rcl dx, 1
-        loop .sh
-.noshift:
-        add ax, [firstsec]
-        adc dx, 0
-        mov cx, [spc]                   ; sectors of this cluster we need
-        cmp cx, [need]
-        jbe .take
-        mov cx, [need]
-.take:  sub [need], cx
-        ; extend the last extent, or start one
-        mov bx, [nextent]
-        test bx, bx
-        jz .new
-        dec bx
-        mov si, bx
-        shl si, 1
-        add si, bx
-        shl si, 1
-        add si, extents                 ; SI = last extent
-        mov bx, [si]
-        mov di, [si + 2]
-        add bx, [si + 4]
-        adc di, 0
-        cmp bx, ax
-        jne .new
-        cmp di, dx
-        jne .new
-        add [si + 4], cx
-        jmp .more
-.new:   mov bx, [nextent]
-        cmp bx, MAXEXT
-        jb .room
-        mov dx, m_fragmented
-        jmp fail_name_close
-.room:  mov si, bx
-        shl si, 1
-        add si, bx
-        shl si, 1
-        add si, extents
-        mov [si], ax
-        mov [si + 2], dx
-        mov [si + 4], cx
-        inc word [nextent]
-.more:  mov ax, [clus]
-        call fat_next
-        cmp word [need], 0
-        jne .next
-        cmp ax, 0FFF8h                  ; the end, and no more
-        jb .bad
-        ret
-.bad:   mov dx, m_badchain
-        jmp fail_name_close
-
-; fat_next: AX = cluster -> AX = the next one in the host's FAT, the
-; same in every copy of it; FAT12's special values as FAT16's
-fat_next:
-        mov [fnclus], ax
-        mov bx, ax
-        cmp word [maxclus], 0FF5h
-        ja .fat16
-        shr bx, 1                       ; FAT12: offset = 1.5 * cluster
-        add bx, ax
-        mov dx, bx
-        mov cl, 9
-        shr dx, cl
-        and bx, 01FFh
-        jmp .read
-.fat16: mov dl, ah                      ; offset = 2 * cluster
-        xor dh, dh
-        xor bh, bh
-        shl bx, 1
-.read:  mov [fnoff], bx
-        mov [fnsec], dx
-        mov ax, dx
-        add ax, [firstfat]
-        mov si, fatcache
-        mov di, fatbuf
-        call fat_entry
-        mov [fnval], dx
-        mov cx, 1
-.copy:  cmp cl, [nfats]
-        jae .same
-        mov ax, [fatsecs]
-        mul cx
-        add ax, [fnsec]
-        add ax, [firstfat]
-        push cx
-        mov si, fatcache2
-        mov di, fatbuf2
-        call fat_entry
-        pop cx
-        cmp dx, [fnval]
-        jne .differ
-        inc cx
-        jmp .copy
-.same:  mov ax, [fnval]
-        ret
-.differ:
-        mov dx, m_fatcopies
-        jmp fail_name_close
-
-; fat_entry: the entry for cluster fnclus at offset fnoff of the two
-; host sectors from AX (FAT sectors, cached: SI = the sector cached,
-; DI = the 1024-byte buffer) -> DX
-fat_entry:
-        cmp ax, [si]
-        je .have
-        mov [si], ax
-        push di
-        xor dx, dx
-        mov cx, 2                       ; a FAT12 entry may span two
-        push cs
-        pop es
-        call host_read
-        pop di
-        jnc .have
-        mov dx, m_readfat
-        jmp fail_name_close
-.have:  mov bx, [fnoff]
-        mov dx, [di + bx]
-        cmp word [maxclus], 0FF5h
-        ja .got
-        test byte [fnclus], 1
-        jz .even
-        mov cl, 4
-        shr dx, cl
-        jmp .f12
-.even:  and dx, 0FFFh
-.f12:   cmp dx, 0FF0h
-        jb .got
-        or dx, 0F000h                   ; FAT12's special values as FAT16's
-.got:   ret
 
 ; ----------------------------------------------------------------------
 ; verify: the whole image, read through DOS and through the extents,
@@ -1817,8 +2524,19 @@ cmd_eject:
         mov dx, m_crit
         jmp fail
 .eject: mov es, [rseg]
+        call release_leaks
+        jnc .noold
+        mov dx, m_oldopen
+        jmp fail
+.noold: push ds                         ; its pending insertion, if any
+        mov bl, [drive]
+        mov ax, MPX_ID << 8 | 2
+        int 2Fh
+        pop ds
+        mov es, [rseg]
         mov di, [rslot]
         cli
+        mov byte [es:di + S.reason], 0
         mov byte [es:di + S.mounted], 0
         mov byte [es:di + S.changed], 1
         mov bx, 0FFFFh
@@ -1848,6 +2566,142 @@ cmd_eject:
         mov dx, m_notours
         jmp fail
 
+; release_leaks: close the handles the resident copy (ES) kept because
+; DOS would not close them (leaks).  CF if one still will not.
+release_leaks:
+        push bx
+        push si
+        mov si, leaks
+.l:     mov bx, [es:si]
+        call res_close
+        jc .r
+        mov word [es:si], 0FFFFh
+        inc si
+        inc si
+        cmp si, leaks + NLEAK * 2
+        jb .l
+        clc
+.r:     pop si
+        pop bx
+        ret
+
+; keep_res: close handle BX of the resident copy (ES); if DOS will not,
+; keep it in a free entry of leaks (MOUNT empties the table first, and
+; adds at most one).  CF if it was kept.
+keep_res:
+        push bx
+        call res_close
+        pop bx
+        jnc .r
+        push si
+        mov si, leaks
+.find:  cmp word [es:si], 0FFFFh
+        je .keep
+        inc si
+        inc si
+        cmp si, leaks + NLEAK * 2
+        jb .find
+        pop si
+        stc
+        ret
+.keep:  mov [es:si], bx
+        pop si
+        stc
+.r:     ret
+
+; ----------------------------------------------------------------------
+; VFD INSERT d: image -- what the chooser (M5) will do: the image goes
+; in at the next safe point (int21), checked as MOUNT checks it but for
+; the compare of every sector (a spot check of each extent instead), and
+; DOS sees a changed disk at its next media check.  The safe point comes
+; at this command's own next DOS call, so the result is reported.
+
+cmd_insert:
+        call check_dos
+        cmp word [argc], 3
+        je .n3
+        mov si, [argv]
+        mov dx, m_operands
+        jmp usage_error
+.n3:    mov si, [argv + 2]
+        call parse_drive
+        mov [drive], al
+        call find_resident
+        jc .notours
+        mov [rseg], es
+        mov al, [drive]
+        call find_slot
+        jc .notours
+        mov [rslot], bx
+        mov si, [argv + 4]              ; the image's full name
+        push cs
+        pop es
+        mov di, imgpath
+        mov ah, 60h
+        int 21h
+        jnc .named
+        mov dx, m_noopen
+        jmp fail_name
+.named: mov si, imgpath
+        mov bl, [drive]
+        push ds
+        mov ax, MPX_ID << 8 | 1
+        int 2Fh
+        pop ds
+        test al, al
+        jz .asked
+        mov dx, m_insbusy               ; (3; a full name always fits)
+        jmp fail
+.asked: mov es, [rseg]
+        mov byte [es:cliact], 0         ; the safe point: at the next call
+        mov ah, 30h
+        int 21h
+        mov es, [rseg]
+        mov byte [es:cliact], 1
+        mov bx, [rslot]
+        cmp byte [es:bx + S.pending], 0
+        je .done
+        mov al, [drive]                 ; DOS was busy: later
+        call putdrive
+        mov si, m_later
+        call puts
+        mov al, 0
+        jmp exit
+.done:  call get_slot
+        mov al, [stg + S.reason]
+        test al, al
+        jnz .refused
+        call mounted_line
+        mov al, 0
+        jmp exit
+.refused:
+        cmp al, E_CLEANUP               ; the drive kept its image
+        jne .why
+        mov dx, m_cleanup
+        jmp fail
+.why:   mov si, m_prefix                ; "vfd: MESSAGE 'NAME'", status 2
+        call puts
+        call reason_line
+        mov al, 2
+        jmp exit
+.notours:
+        mov dx, m_notours
+        jmp fail
+
+; reason_line: "MESSAGE 'NAME'" and the line's end, for the refused
+; insertion in stg
+reason_line:
+        mov al, [stg + S.reason]
+        call errmsg
+        mov si, dx
+        call puts
+        mov si, m_q1
+        call puts
+        mov si, imgpath
+        call puts
+        mov si, m_q2
+        jmp puts
+
 ; ----------------------------------------------------------------------
 ; VFD STATUS (also VFD alone): a line for each drive
 
@@ -1872,12 +2726,47 @@ cmd_status:
 .empty: mov al, [drive]
         call putdrive
         mov si, m_empty
+        cmp byte [stg + S.reason], 0
+        jne .refused
         call puts
-.done:  pop bx
+        jmp .done
+.refused:                               ; "A: is empty: MESSAGE 'NAME'"
+        mov si, m_emptyc
+        call puts
+        call reason_line
+.done:  mov es, [rseg]                  ; "A: takes 'NAME' next"
+        pop bx
+        push bx
+        cmp byte [es:bx + S.pending], 0
+        je .nopend
+        mov al, [drive]
+        call putdrive
+        mov si, m_takes
+        call puts
+        push ds
+        mov ds, [rseg]
+        mov si, ppath
+        call puts
+        pop ds
+        mov si, m_q2
+        call puts
+.nopend:
+        pop bx
 .next:  add bx, S_size
         cmp bx, slots + NSLOT * S_size
         jb .slot
-        mov al, 0
+        mov es, [rseg]                  ; handles DOS would not close
+        mov bx, leaks
+.leak:  cmp word [es:bx], 0FFFFh
+        jne .held
+        inc bx
+        inc bx
+        cmp bx, leaks + NLEAK * 2
+        jb .leak
+        jmp .end
+.held:  mov si, m_leaks
+        call puts
+.end:   mov al, 0
         jmp exit
 
 ; ----------------------------------------------------------------------
@@ -1914,14 +2803,23 @@ cmd_unload:
         jmp fail
 .inst:  mov [rseg], es
         call guard
-        mov ax, 352Fh
-        int 21h
-        cmp bx, int2f
+        mov si, hooks                   ; INT 2Fh, 21h, 13h: still VFD's
+.hook:  lodsw
+        test ax, ax
+        jz .ours
+        int 21h                         ; AX=35xxh: get the vector
+        lodsw
+        cmp bx, ax
         jne .hooked
+        lodsw
         mov ax, es
         cmp ax, [rseg]
-        je .ours
+        je .hook
+        dec si
+        dec si
 .hooked:
+        lodsw                           ; its number, for the message
+        mov [m_hooknum], ax
         mov dx, m_hooked
         jmp fail
 .ours:  mov ah, 19h
@@ -2004,6 +2902,19 @@ cmd_unload:
 .dslot: mov es, [rseg]                  ; if one will not close, it stays
         cmp byte [es:bx + S.order], 0   ; in, and UNLOAD stops (any drive
         je .dnext                       ; before it stays empty)
+        call release_leaks              ; images VFD is done with first
+        mov al, [es:bx + S.drive]
+        mov [drive], al
+        mov dx, m_oldopen
+        jc .nogo1
+        push bx
+        push ds                         ; its pending insertion, if any
+        mov bl, al
+        mov ax, MPX_ID << 8 | 2
+        int 2Fh
+        pop ds
+        pop bx
+        mov es, [rseg]
         push bx
         cli
         mov byte [es:bx + S.mounted], 0
@@ -2020,10 +2931,9 @@ cmd_unload:
         mov [es:bx + S.imghandle], di
         mov byte [es:bx + S.mounted], 1
         sti
-        mov al, [es:bx + S.drive]
-        mov [drive], al
         mov dx, m_noclose
-        jmp fail_drive
+.nogo:  jmp fail_drive
+.nogo1: jmp fail
 .dnext: add bx, S_size
         cmp bx, slots + NSLOT * S_size
         jb .dslot
@@ -2070,8 +2980,18 @@ cmd_unload:
         jmp .rest
 
 .unhook:
-        push ds
         mov es, [rseg]
+        push ds
+        lds dx, [es:old21]
+        mov ax, 2521h
+        int 21h
+        pop ds
+        push ds
+        lds dx, [es:old13]
+        mov ax, 2513h
+        int 21h
+        pop ds
+        push ds
         lds dx, [es:old2f]
         mov ax, 252Fh
         int 21h
@@ -2277,26 +3197,6 @@ putdrive:
 ; standard BPBs: bytes/sector, sectors/cluster, reserved, FATs, root
 ; entries, total sectors, media, FAT sectors, sectors/track, heads,
 ; hidden (dword), big total (dword)
-%macro fmt 9
-        dw 512
-        db %1
-        dw 1
-        db 2
-        dw %2, %3
-        db %4
-        dw %5, %6, %7
-        dd 0, 0
-%endmacro
-formats:
-        fmt 1,  64,  320, 0FEh, 1,  8, 1, 0, 0  ; 160K
-        fmt 1,  64,  360, 0FCh, 2,  9, 1, 0, 0  ; 180K
-        fmt 2, 112,  640, 0FFh, 1,  8, 2, 0, 0  ; 320K
-        fmt 2, 112,  720, 0FDh, 2,  9, 2, 0, 0  ; 360K
-        fmt 2, 112, 1440, 0F9h, 3,  9, 2, 0, 0  ; 720K
-        fmt 1, 224, 2400, 0F9h, 7, 15, 2, 0, 0  ; 1.2M
-        fmt 1, 224, 2880, 0F0h, 9, 18, 2, 0, 0  ; 1.44M
-        fmt 2, 240, 5760, 0F0h, 9, 36, 2, 0, 0  ; 2.88M
-        times 25 db 0
 
 s_help:    db '--HELP', 0
 s_h:       db '-H', 0
@@ -2307,16 +3207,20 @@ s_mount:   db 'MOUNT', 0
 s_eject:   db 'EJECT', 0
 s_statusw: db 'STATUS', 0
 s_unload:  db 'UNLOAD', 0
+s_insert:  db 'INSERT', 0
 s_replace: db '--REPLACE', 0
 
 m_usage:
         db 'Usage: VFD MOUNT d: image [--replace]', 13, 10
+        db '       VFD INSERT d: image', 13, 10
         db '       VFD EJECT d:', 13, 10
         db '       VFD STATUS', 13, 10
         db '       VFD UNLOAD', 13, 10
         db 'Put a raw floppy image file in virtual drive d:, read-only;', 13, 10
         db 'two drives at most.  SHARE must be loaded: the image stays', 13, 10
         db 'open, and protected, until it is ejected or replaced.', 13, 10
+        db 'INSERT changes the image as a disk change: at the next safe', 13, 10
+        db 'point, checked then, and seen by DOS as a changed disk.', 13, 10
         db 13, 10
         db '      --replace  let d: be a real floppy drive, until UNLOAD', 13, 10
         db '  -h, --help     display this help and exit', 13, 10
@@ -2346,13 +3250,22 @@ m_fatcopies: db 'the copies of the FAT disagree on the disk holding', 0
 m_readfat: db 'cannot read the FAT of the disk holding', 0
 m_readimg: db 'cannot read', 0
 m_differ:  db 'reading its sectors directly does not give the file', 0
+m_critins: db 'a disk error while it was checked', 0
+m_cleanup: db 'DOS would still not close an image VFD is done with', 0
+errmsgs:   dw m_nosft, m_notlocal, m_selfhost, m_onvfd, m_secsize
+           dw m_noshare, m_noprobe, m_noopen
+           dw m_badsize, m_badbpb, m_nobpb, m_fragmented, m_badchain
+           dw m_fatcopies, m_readfat, m_readimg, m_differ, m_critins
+           dw m_cleanup
 m_twodrives: db 'VFD serves two drives at most', 0
 m_badopt:  db 'unrecognized option', 0
 m_filesopen: db 'files are open on', 0
 m_filesopen2: db 'files are open on the drive', 0
 m_curdrv:  db 'the current drive is', 0
 m_changed: db 'DOS', 39, 's drives were changed after VFD attached', 0
-m_hooked:  db 'another program hooked INT 2Fh after VFD: unload it first', 0
+m_hooked:  db 'another program hooked INT '
+m_hooknum: db '2Fh after VFD: unload it first', 0
+hooks:     dw 352Fh, int2f, '2F', 3521h, int21, '21', 3513h, int13, '13', 0
 m_notinst1: db 'VFD is not installed', 0
 m_unloaded: db 'VFD unloaded', 13, 10, 0
 m_nofree:  db 'but DOS did not free its memory: it is lost until DOS restarts', 0
@@ -2362,7 +3275,7 @@ m_noshare: db 'file sharing is not enforced: load SHARE first', 0
 m_noprobe: db 'cannot check that file sharing is enforced', 0
 m_crit:    db 'a disk error was ignored; nothing was changed', 0
 m_critold: db 'a disk error was ignored releasing the old image', 0
-m_closeold: db 'the old image could not be closed: it stays open until DOS restarts', 0
+m_closeold: db 'the old image could not be closed yet: EJECT, MOUNT or UNLOAD will try again', 0
 m_noclose: db 'cannot close the image, so it stays in', 0
 m_lastdrive: db 'drive letter beyond LASTDRIVE', 0
 m_nochain: db 'cannot find the end of DOS', 39, 's chain of drives', 0
@@ -2370,6 +3283,12 @@ m_inuse:   db 'drive is in use by DOS (only a floppy drive can be replaced, with
 m_notours: db 'not a VFD drive', 0
 m_notinst: db 'VFD is not installed', 13, 10, 0
 m_empty:   db ' is empty', 13, 10, 0
+m_emptyc:  db ' is empty: ', 0
+m_takes:   db " takes '", 0
+m_leaks:   db 'VFD still holds an image DOS would not close (EJECT, MOUNT and UNLOAD try again)', 13, 10, 0
+m_insbusy: db 'another drive', 39, 's disk change is going on: try again', 0
+m_later:   db ' takes the image at the next safe point (DOS is busy)', 13, 10, 0
+m_oldopen: db 'DOS will not close an image VFD is done with', 0
 m_ejected: db ' ejected', 13, 10, 0
 m_is:      db ' is ', 0
 m_comma:   db ', ', 0
@@ -2388,49 +3307,25 @@ cdssize:  resw 1
 drvoff:   resw 1
 argc:     resw 1
 argv:     resw 4
-handle:   resw 1
-firclus:  resw 1
-fsize:    resd 1
 cds:      resd 1
 cdsdpb:   resd 1
-stdbpb:   resw 1
 lol:      resd 1
 isreplace: resb 1
 replace:  resb 1
 sfsize:   resw 1
 rseg:     resw 1
+actseg:   resw 1                  ; the resident copy whose cliact is set
 rslot:    resw 1
 tdpb:     resd 1
 curdrv:   resb 1
 numio:    resb 1
 ord:      resb 1
           resb 1
-spc:      resw 1
-shift:    resb 1
-          resb 1
-firstfat: resw 1
-firstsec: resw 1
-maxclus:  resw 1
-need:     resw 1
-clus:     resw 1
-fatcache: resw 1
-fatcache2: resw 1
-fnclus:   resw 1
-fnoff:    resw 1
-fnsec:    resw 1
-fnval:    resw 1
-fatsecs:  resw 1
-nfats:    resb 1
-          resb 1
 vsec:     resw 1
 vcount:   resw 1
 numbuf:   resb 8
 drvbuf:   resb 3
 argbuf:   resb 130
-bootbuf:  resb 1024                ; boot sector and first FAT sector
-fatbuf:   resb 1024                ; the first FAT
-fatbuf2:  resb 1024                ; the others
-seen:     resb 8192                ; a bit for each cluster in the chain
 bufa:     resb 4096
 bufb:     resb 4096
 bss_end:

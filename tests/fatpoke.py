@@ -17,8 +17,11 @@ FIRST-CLUSTER.  DAMAGE is one of:
     short   the eleventh cluster's entry ends the chain
     long    the last cluster's entry is a free cluster, which ends it
     copy    in the second FAT only, the first cluster's entry skips ahead
+    sums    in the second FAT only, two words of the chain's entries in
+            one sector are changed: the copies differ, but the sector's
+            rotate-and-add checksum (VFD's former comparison) is the same
 
-Every damage but copy is made in every copy of the FAT.
+Every damage but copy and sums is made in every copy of the FAT.
 """
 
 import struct
@@ -85,6 +88,9 @@ def main():
         elif damage == "copy":
             edits = [(first, chain[5])]
             targets = fats[1:2]
+        elif damage == "sums":
+            collide(fats[1], fat12, chain, get)
+            edits = []
         else:
             sys.exit("unknown damage " + damage)
         for fat in targets:
@@ -93,6 +99,57 @@ def main():
         f.seek(offset + reserved * bps)
         for fat in fats:
             f.write(fat)
+
+
+def sum0(sector):
+    total = 0
+    for (w,) in struct.iter_unpack("<H", sector):
+        total = (((total << 1) | (total >> 15)) & 0xFFFF)
+        total = (total + w) & 0xFFFF
+    return total
+
+
+def collide(fat, fat12, chain, get):
+    """Change one aligned word of the chain's entries, and another in the
+    same sector so that the sector's sum0 is what it was: the checksum
+    can be run backwards (s = rol(s) + w undoes as s = ror(s - w))."""
+    before = bytes(fat)
+    inchain = set(chain[3:-1])
+
+    def entries(at):
+        if fat12:
+            return {n for b in (at, at + 1) for n in (b * 2 // 3, (b - 1) * 2 // 3)}
+        return {at // 2}
+
+    words = []
+    for c in chain[3:]:
+        at = c * 2 if not fat12 else c * 3 // 2
+        at += at & 1
+        if entries(at) <= inchain and at not in words:
+            words.append(at)
+    for x in words:
+        ys = [y for y in words if y // 512 == x // 512 and y >= x + 8]
+        if ys:
+            y = ys[0]
+            break
+    else:
+        sys.exit("collide: no place found")
+    sec = x // 512 * 512
+    w = list(struct.unpack_from("<256H", fat, sec))
+    target = sum0(before[sec:sec + 512])
+    i, j = (x - sec) // 2, (y - sec) // 2
+    w[i] ^= 0x0101                      # the first change
+    t = 0                               # forward to just before j
+    for k in range(j):
+        t = (((t << 1) | (t >> 15)) & 0xFFFF) + w[k] & 0xFFFF
+    u = target                          # back from the end to j
+    for k in range(255, j, -1):
+        u = (u - w[k]) & 0xFFFF
+        u = ((u >> 1) | (u << 15)) & 0xFFFF
+    w[j] = (u - (((t << 1) | (t >> 15)) & 0xFFFF)) & 0xFFFF
+    struct.pack_into("<256H", fat, sec, *w)
+    assert sum0(bytes(fat[sec:sec + 512])) == target
+    assert any(get(before, n) != get(fat, n) for n in chain)
 
 
 main()

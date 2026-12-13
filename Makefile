@@ -10,7 +10,7 @@ VERSION := $(shell cat VERSION)
 # Test helpers, never part of a release (see each source's header).
 HELPERS = build/mbr.bin build/wrtest.com build/hold.com build/hostop.com \
           build/rdsecs.com build/fault.com build/dosdump.com build/bufs.com \
-          build/bios13.com
+          build/bios13.com build/midswap.com build/vfdx.com
 
 all: vfd.com build/vfdtrace.com
 

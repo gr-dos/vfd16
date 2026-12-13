@@ -174,19 +174,77 @@ Left for later, by hand: MS-DOS 3.30 and 5.00 (their DPB, CDS and SFT
 layouts, which VFD handles by version, are untested), and nanite's BIOS
 (M8).
 
-### M4: swapping, geometry, cache and media change
+### M4: swapping, geometry, cache and media change (in CI now)
 
-- Repeated swaps (20+) across geometries, each followed by DIR and a
-  compare of a file's contents.
-- A swap with a file open on the old disk: the documented behavior
-  (and, if bit 11 and volume IDs are adopted, DOS's "insert volume"
-  prompt).
-- An image missing or replaced on the host between catalog and
-  insertion: the drive ends up empty, with the reason in STATUS.
-- An image modified on the host while mounted (size or first cluster
-  changed): refused at insertion, never stale.
-- A swap requested during a long read: it takes effect only after the
-  request.
+`tests/grdos.sh`, the `swap` and `swaphold` boots, with `VFD INSERT`
+(the chooser's path: the image recorded, put in at the next safe point):
+
+- **24 swaps** across all eight standard formats (160K, 180K, 320K,
+  360K, 720K, 1.2M, 1.44M, 2.88M), three rounds, each followed by DIR
+  (the volume label and file) and a COPY compared with the host's copy.
+- **A swap with a file open on the old disk** (HOLD): the documented
+  behavior, the swap goes ahead and DIR shows the new disk. Bit 11 and
+  volume IDs are not adopted (design.md, "Media change").
+- **A missing image** and **a damaged BPB**: refused, with the reason;
+  the drive is left empty and STATUS says why; an absolute read of it
+  fails.
+- **An image changed on the host between insertions** (overwritten by
+  another format): inserted with its new contents, never stale; then
+  deleted: refused.
+- **A swap asked for during a long read** (`tests/midswap.asm`: one
+  90-sector INT 25h read; at its first INT 13h call it asks VFD for
+  another disk through INT 2Fh): the read is all the old disk's
+  sectors; the new disk is in afterwards.
+- **DOS failing to close the old image** at the safe point (FAULT): the
+  new image is in; EJECT closes the old one (refusing once while DOS
+  still fails), and UNLOAD then restores DOS's tables exactly.
+- INSERT on a letter that is not a VFD drive is refused.
+- **Handles DOS will not close** (FAULT 128, every close failing): an
+  image refused while the old one's close also fails keeps both
+  handles; the next insertion is refused and leaves the drive as it is,
+  MOUNT and UNLOAD are refused too, STATUS says so; once DOS closes
+  again the next insertion closes both first and goes on, and HOSTOP
+  can open both images for writing. MOUNT over an image whose close
+  fails keeps it for EJECT. Three handles at one insertion (FAULT 1024
+  + 128: the sharing probe opens, and nothing closes) are all kept and
+  later closed. A critical error at MOUNT's disk reset after the
+  resident open (new FAULT 2048), with that close failing too, for a
+  replacement (A: keeps its image) and an attachment (B: not attached,
+  DOS's tables byte-identical): the handle is kept, and closed by the
+  next MOUNT or EJECT. After UNLOAD, no image is left open.
+- **Sharing, at every insertion** (the `share` boot): refused when SHARE
+  says it is not installed (FAULT 256), when the probe's open is
+  refused for another reason (FAULT 2), and when it is not refused at
+  all (FAULT 1024, the open made denying none); the probe's own handle
+  is closed.
+- **FAT copies compared exactly** (the `chain12` and `chain16` boots,
+  `sums`): the second FAT differs from the first in chain entries,
+  with every sector's rotate-and-add checksum unchanged; refused.
+
+`tests/vfdx.asm` drives the INT 2Fh calls and the safe point directly
+(the `excl` boot, FAULT under VFD):
+
+- **Flags (F2)**: an insertion asked for with DF and the arithmetic flags
+  set: the name arrives whole, the caller's flags and registers come
+  back, and DOS gets the caller's flags both when the safe point runs
+  and when it does not.
+- **Cancel (F5)**: an insertion cancelled, then one for the other drive
+  asked for at once: accepted, and only it goes in.
+- **Each exclusion (F6)**, with an insertion pending: InDOS set, the
+  critical error flag set, a DOS call from inside a BIOS disk call
+  (FAULT 512), VFD's driver serving an INT 25h request (with InDOS 0),
+  an insertion already going in (from INT 13h inside it), and a VFD
+  command running (VFDX COMMAND asks at the command's own installation
+  check). Each defers it, with the count of insertions carried out
+  unchanged; it goes in once when none holds.
+- **The caller's state**: PSP, extended error, INT 23h and INT 24h, the
+  same after a safe point with nothing pending, a good insertion and a
+  refused one.
+
+What M4 does not test: the spot check finding a mismatch (that would
+take dirty host buffers DOS did not flush, which the flush before it
+rules out on GR-DOS), and a busy DOS that makes no idle INT 21h call
+for a long time (the insertion waits; M5 adds INT 28h).
 
 ### M5: directory chooser
 
