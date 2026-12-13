@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault, dosdump, bufs, midswap) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -50,7 +50,7 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" \
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" \
          "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
@@ -449,7 +449,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -1131,13 +1131,46 @@ vfd eject a: >c:\o73.txt
 call rc 73
 vfd eject a: >c:\o74.txt
 call rc 74
+vfd insert a: c:\images\f720.img >c:\o80.txt
+call rc 80
+fault 128 >nul
+vfd insert a: c:\images\badbpb.img >c:\o81.txt
+call rc 81
+vfd >c:\o82.txt
+vfd insert a: c:\images\f1440.img >c:\o83.txt
+call rc 83
+vfd >c:\o84.txt
+vfd mount a: c:\images\f1440.img >c:\o85.txt
+call rc 85
+vfd unload >c:\o86.txt
+call rc 86
+fault 0 >nul
+vfd insert a: c:\images\f1440.img >c:\o87.txt
+call rc 87
+vfd >c:\o88.txt
+hostop W c:\images\badbpb.img >c:\o89.txt
+hostop W c:\images\f720.img >c:\o90.txt
+fault 16 >nul
+vfd mount a: c:\images\f720.img >c:\o91.txt
+call rc 91
+vfd >c:\o92.txt
+vfd eject a: >c:\o93.txt
+call rc 93
+vfd >c:\o94.txt
+hostop W c:\images\f1440.img >c:\o95.txt
+vfd insert a: c:\images\disk2.img >c:\o96.txt
+call rc 96
+fault 16 >nul
+vfd insert a: c:\images\f160.img >c:\o97.txt
+call rc 97
 vfd unload >c:\o75.txt
 call rc 75
+hostop W c:\images\disk2.img >c:\o98.txt
+hostop W c:\images\f160.img >c:\o99.txt
 dosdump c:\out\d1.txt
 EOS
 } > swap/steps.txt
 BASE=swap.base.img bootc swap
-rm -f swap.base.img
 cd swap || exit 2
 rc 1 0
 n=10
@@ -1190,8 +1223,144 @@ rc 73 2
 says 73 "cannot close an image that was in A:"
 rc 74 0
 says 74 "A: ejected"
+# (F3) every handle VFD opens is kept until DOS closes it.  DOS fails
+# every close (FAULT 128): a refused image's handle and the old image's
+# are both kept; no insertion, MOUNT or UNLOAD goes on while they are
+# (each would open more), and the drive keeps what it has
+rc 80 0
+rc 81 2
+says 81 "BPB is damaged"
+says 82 "A: is empty: its boot sector's BPB is damaged"
+says 82 "A: still holds an image DOS would not close"
+rc 83 2
+says 83 "DOS would still not close an image that was in A:"
+says 84 "A: is empty"
+says 84 "A: still holds an image DOS would not close"
+rc 85 2
+says 85 "cannot close an image that was in A:"
+rc 86 2
+says 86 "cannot close an image that was in A:"
+# DOS closes again: the next insertion closes both first, and goes on
+rc 87 0
+says 87 "A: is C:\\IMAGES\\F1440.IMG"
+lacks 88 "still holds"
+says 89 "ok"
+says 90 "ok"
+# MOUNT over the drive's image, and the old one's close fails: kept,
+# and EJECT closes it
+rc 91 2
+says 91 "the old image could not be closed yet"
+says 92 "A: still holds an image DOS would not close"
+rc 93 0
+lacks 94 "still holds"
+says 95 "ok"
+# a close failing at the safe point, then UNLOAD: nothing left open
+rc 96 0
+rc 97 0
 rc 75 0
+says 98 "ok"
+says 99 "ok"
 check "M4 swaps: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D1.TXT
+cd ..
+
+# (F2, F5, F6) The insertion call and the safe point, driven directly
+# by VFDX, with FAULT under VFD (it records the flags each AH=0Bh call
+# reaches DOS with, and makes a DOS call from inside a BIOS disk call).
+# Each of the safe point's conditions is made to hold in turn while an
+# insertion is pending: it waits, nothing is opened or read (the count
+# of insertions carried out stays), and it goes in, once, when none
+# holds.  The caller's flags, registers, PSP, extended error and INT
+# 23h/24h are kept, around both a good insertion and a refused one.
+mkdir -p excl
+cat > excl/steps.txt <<'EOS'
+fault 0 >nul
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+vfd mount b: c:\images\disk2.img >c:\o2.txt
+call rc 2
+vfdx flags a: c:\images\f720.img >c:\o3.txt
+vfd >c:\o4.txt
+vfdx cancel a: c:\images\f1440.img b: c:\images\f360.img >c:\o5.txt
+vfd >c:\o6.txt
+fault 512 >nul
+vfdx gates a: c:\images\f1440.img >c:\o7.txt
+fault 0 >nul
+vfd >c:\o8.txt
+vfdx driver a: c:\images\f720.img >c:\o9.txt
+vfd >c:\o10.txt
+vfdx running a: c:\images\f1440.img b: c:\images\f160.img >c:\o11.txt
+vfd >c:\o12.txt
+vfdx state a: c:\images\f720.img c:\images\badbpb.img >c:\o16.txt
+vfd >c:\o17.txt
+vfdx command a: c:\images\f2880.img >c:\o13.txt
+vfd >c:\o14.txt
+vfd >c:\o15.txt
+EOS
+BASE=swap.base.img bootc excl
+rm -f swap.base.img
+cd excl || exit 2
+rc 1 0
+rc 2 0
+# a request made with DF and the arithmetic flags set (F2): the name
+# arrives whole, and the flags go back to the caller, and on to DOS
+# (whether the safe point runs or not), as they were
+says 3 "insert 0"
+says 3 "caller flags kept"
+says 3 "registers kept"
+says 3 "pending 1"
+says 3 "flags to DOS, safe point running: passed on"
+says 3 "pending after 0"
+says 3 "insertions 1"
+says 3 "flags to DOS, idle: passed on"
+says 4 "A: is c:\\images\\f720.img, 1440 sectors"
+# cancelled, then another drive's asked for at once (F5): accepted, and
+# only that one goes in
+says 5 "ask 1 0"
+says 5 "cancel 0"
+says 5 "ask 2 0"
+says 5 "pending 1 0"
+says 5 "pending 2 1"
+says 5 "in 2 1"
+says 5 "insertions 1"
+says 6 "A: is c:\\images\\f720.img"
+says 6 "B: is c:\\images\\f360.img"
+# each exclusion (F6): waits, then in once
+says 7 "ask 1 0"
+says 7 "asked: pending 1 inserted 0"
+says 7 "InDOS set: pending 1 inserted 0"
+says 7 "critical error set: pending 1 inserted 0"
+says 7 "in a BIOS disk call: pending 1 inserted 0"
+says 7 "free: pending 0 inserted 1"
+says 7 "again: pending 0 inserted 1"
+says 7 "DOS calls from the BIOS disk call 1"
+says 8 "A: is c:\\images\\f1440.img"
+# VFD's driver serving a request, InDOS 0
+says 9 "ask 0"
+says 9 "driver busy 1"
+says 9 "pending then 1"
+says 9 "inserted then 0"
+says 9 "after: pending 0 inserted 1"
+says 10 "A: is c:\\images\\f720.img"
+# an insertion going in: another drive's is refused as busy
+says 11 "ask 3"
+says 11 "pending then 0"
+says 11 "insertions 1"
+says 12 "A: is c:\\images\\f1440.img"
+says 12 "B: is c:\\images\\f360.img"
+# the caller's state, with nothing pending, a good image, a refused one
+n=$(grep -c "extended error kept" O16.TXT)
+check "safe point: the extended error kept (3 times)" [ "$n" = 3 ]
+n=$(grep -c "PSP kept" O16.TXT)
+check "safe point: the PSP kept (3 times)" [ "$n" = 3 ]
+n=$(grep -c "INT 23h, 24h kept" O16.TXT)
+check "safe point: INT 23h, 24h kept (3 times)" [ "$n" = 3 ]
+n=$(grep -c "pending 0" O16.TXT)
+check "safe point: each went in at once (3 times)" [ "$n" = 3 ]
+says 17 "A: is empty: its boot sector's BPB is damaged"
+# a VFD command running: the insertion waits for its end
+says 13 "armed"
+says 14 "A: takes 'c:\\images\\f2880.img'"
+says 15 "A: is c:\\images\\f2880.img"
 cd ..
 
 # A file open on the old disk does not stop a change: as with a real
@@ -1268,6 +1437,22 @@ for v in noshare share; do
             echo 'call rc 22'
             echo 'fault 0 >nul'
             echo 'vfd >c:\o23.txt'
+            # (F1) an insertion checks sharing as MOUNT does
+            echo 'fault 2 >nul'
+            echo 'vfd insert a: c:\images\disk2.img >c:\o24.txt'
+            echo 'call rc 24'
+            echo 'vfd >c:\o25.txt'
+            echo 'fault 256 >nul'
+            echo 'vfd insert a: c:\images\disk2.img >c:\o26.txt'
+            echo 'call rc 26'
+            echo 'fault 1024 >nul'
+            echo 'vfd insert a: c:\images\disk2.img >c:\o27.txt'
+            echo 'call rc 27'
+            echo 'fault 0 >nul'
+            echo 'vfd >c:\o28.txt'
+            echo 'hostop W c:\images\disk2.img >c:\o29.txt'
+            echo 'vfd insert a: c:\images\disk2.img >c:\o30.txt'
+            echo 'call rc 30'
         fi
     } > $v/steps.txt
     cp before.img $v.base.img
@@ -1340,6 +1525,20 @@ for v in noshare share; do
         rc 22 2
         says 22 "cannot check that file sharing is enforced"
         says 23 "A: is C:\\IMAGES\\DISK1.IMG"
+        # (F1) and an insertion is refused the same three ways (the
+        # drive is left empty), then goes in with sharing enforced; the
+        # probe's own handle, opened when sharing seemed off, is closed
+        rc 24 2
+        says 24 "cannot check that file sharing is enforced 'C:\\IMAGES\\DISK2.IMG'"
+        says 25 "A: is empty: cannot check that file sharing is enforced"
+        rc 26 2
+        says 26 "file sharing is not enforced: load SHARE first 'C:\\IMAGES\\DISK2.IMG'"
+        rc 27 2
+        says 27 "file sharing is not enforced: load SHARE first 'C:\\IMAGES\\DISK2.IMG'"
+        says 28 "A: is empty: file sharing is not enforced"
+        says 29 "ok"
+        rc 30 0
+        says 30 "A: is C:\\IMAGES\\DISK2.IMG"
     fi
     cd ..
 done
@@ -1643,7 +1842,7 @@ cd ..
 # as VFD does.  Every one is refused, and the good one stays in the
 # drive.  (These disks are damaged: no fsck.)
 
-damages="free one rsvd bad loop cycle short long copy"
+damages="free one rsvd bad loop cycle short long copy sums"
 for fb in 12:16 16:$HD_CYLINDERS; do
     bits=${fb%%:*} cyls=${fb#*:}
     bd=chain$bits
@@ -1680,7 +1879,7 @@ for fb in 12:16 16:$HD_CYLINDERS; do
     n=2
     for d in $damages; do
         rc $n 2
-        if [ $d = copy ]; then
+        if [ $d = copy ] || [ $d = sums ]; then
             says $n "the copies of the FAT disagree on the disk holding"
         else
             says $n "its clusters in the FAT do not match its size"

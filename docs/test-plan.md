@@ -199,11 +199,46 @@ layouts, which VFD handles by version, are untested), and nanite's BIOS
   new image is in; EJECT closes the old one (refusing once while DOS
   still fails), and UNLOAD then restores DOS's tables exactly.
 - INSERT on a letter that is not a VFD drive is refused.
+- **Handles DOS will not close** (FAULT 128, every close failing): an
+  image refused while the old one's close also fails keeps both
+  handles; the next insertion is refused and leaves the drive as it is,
+  MOUNT and UNLOAD are refused too, STATUS says so; once DOS closes
+  again the next insertion closes both first and goes on, and HOSTOP
+  can open both images for writing. MOUNT over an image whose close
+  fails keeps it for EJECT. After UNLOAD, no image is left open.
+- **Sharing, at every insertion** (the `share` boot): refused when SHARE
+  says it is not installed (FAULT 256), when the probe's open is
+  refused for another reason (FAULT 2), and when it is not refused at
+  all (FAULT 1024, the open made denying none); the probe's own handle
+  is closed.
+- **FAT copies compared exactly** (the `chain12` and `chain16` boots,
+  `sums`): the second FAT differs from the first in chain entries,
+  with every sector's rotate-and-add checksum unchanged; refused.
 
-What M4 does not test: an insertion while DOS is busy (it waits for the
-next safe point; INSERT then says so), and the spot check finding a
-mismatch (that would take dirty host buffers DOS did not flush, which
-the flush before it rules out on GR-DOS).
+`tests/vfdx.asm` drives the INT 2Fh calls and the safe point directly
+(the `excl` boot, FAULT under VFD):
+
+- **Flags (F2)**: an insertion asked for with DF and the arithmetic flags
+  set: the name arrives whole, the caller's flags and registers come
+  back, and DOS gets the caller's flags both when the safe point runs
+  and when it does not.
+- **Cancel (F5)**: an insertion cancelled, then one for the other drive
+  asked for at once: accepted, and only it goes in.
+- **Each exclusion (F6)**, with an insertion pending: InDOS set, the
+  critical error flag set, a DOS call from inside a BIOS disk call
+  (FAULT 512), VFD's driver serving an INT 25h request (with InDOS 0),
+  an insertion already going in (from INT 13h inside it), and a VFD
+  command running (VFDX COMMAND asks at the command's own installation
+  check). Each defers it, with the count of insertions carried out
+  unchanged; it goes in once when none holds.
+- **The caller's state**: PSP, extended error, INT 23h and INT 24h, the
+  same after a safe point with nothing pending, a good insertion and a
+  refused one.
+
+What M4 does not test: the spot check finding a mismatch (that would
+take dirty host buffers DOS did not flush, which the flush before it
+rules out on GR-DOS), and a busy DOS that makes no idle INT 21h call
+for a long time (the insertion waits; M5 adds INT 28h).
 
 ### M5: directory chooser
 

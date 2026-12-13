@@ -26,7 +26,7 @@ rest is analysis, with the milestone that will verify it.
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Needs 3.10; tested on 4.00 only; verified on an 8086 |
 | D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused; there is no override. | Verified (M2, read-only): with VFD holding an image, delete, FCB delete, rename, truncate, open for writing, attribute changes and COPY's open are refused; without SHARE, MOUNT is refused |
 | D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
-| D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. | Verified (M4) |
+| D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running, no insertion already going in. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. The caller's flags, registers, PSP, extended error and INT 23h/24h are kept. | Verified (M4): each condition, made to hold with an insertion pending, defers it with no file opened or sector read, and it goes in exactly once when none holds; the caller's state is kept around a good insertion and a refused one (VFDX). Assumed, not shown: that these conditions are *enough* on every DOS (that no other DOS-internal state, such as a network redirector or a DOS 5+ UMB link, makes the entry of an idle INT 21h call unsafe), and the safety of AH=0Bh, 30h and the others GR-DOS's programs make there; a busy DOS that never makes an idle INT 21h call never gets the image (the chooser's own hook, M5, will add INT 28h) |
 | D11 | **Writable mounts only on explicitly supported configurations** (S1 to S5 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after MOUNT's verify), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
 
 ## Context and constraints
@@ -456,14 +456,38 @@ When an image is chosen (D5), it goes in as an **insertion** (M4,
 3. It checks the image as MOUNT does (the same code, `examine`, now in
    the resident part): the SFT, local and not on a VFD drive, the size,
    the BPB (D10), the host's sector size, the whole FAT chain, and the
-   FAT copies, which must agree in every FAT sector the chain was read
-   from. Instead of MOUNT's compare of every sector, the first sector
-   of each extent is read through DOS and through the extent, and must
-   agree: a swap must be quick.
+   FAT copies, which must agree exactly, entry by entry, for every
+   cluster of the chain (no checksum: one that differs in the copies is
+   refused even where a checksum would not notice). Sharing must be
+   enforced, as for MOUNT (D9: SHARE installed, and a second open of
+   the image refused as a sharing violation). Instead of MOUNT's
+   compare of every sector, the first sector of each extent is read
+   through DOS and through the extent, and the two must be the same,
+   byte for byte: a swap must be quick.
 4. If all is well the drive holds the new image and says "changed" at
    DOS's next media check, and the old image's handle is closed. If
    not, the drive stays **empty**, with the reason for STATUS (and the
    chooser) to show: "A: is empty: cannot open 'C:\IMAGES\GONE.IMG'".
+5. Every handle VFD opens is kept until DOS closes it. One DOS will not
+   close (the old image's, or a refused image's) is kept for the drive,
+   and tried again first by the next insertion, MOUNT, EJECT or UNLOAD;
+   while one still will not close, each of those refuses to go on
+   (an insertion leaves the drive as it was, "DOS would still not close
+   an image that was in A:"), so no more pile up. STATUS says so.
+
+The calls (INT 2Fh AH=D6h; each returns with the caller's flags, and
+the direction flag is never taken from the caller):
+
+- AL=1 **insert**: BL = drive (0 = A:), DS:SI = the full name. AL=0
+  recorded, 1 not a VFD drive, 2 name too long, 3 busy (another drive's
+  pending, or one going in now). Asked again for the same drive before
+  the safe point, the later image wins.
+- AL=2 **cancel**: BL = drive; its pending insertion, if any, is
+  dropped. EJECT, MOUNT and UNLOAD cancel through it too, so another
+  drive may be asked for at once.
+- AL=3 **query**: BL = drive. AH bit 0 pending, bit 1 an image in, bit
+  2 an insertion going in now, bit 3 the driver busy; BH the reason the
+  last insertion was refused; CX the insertions carried out.
 
 Since the image is opened and examined at the moment it goes in,
 nothing about it is cataloged but its name: an image replaced on the
@@ -476,7 +500,13 @@ new contents; a change asked for during a 90-sector INT 25h read
 (`tests/midswap.asm`, from INT 13h), which returned the old disk's
 sectors, the new disk going in after it; and DOS failing to close the
 old image at the safe point (FAULT), which leaves the new one in and
-the old handle for EJECT, MOUNT or UNLOAD to close.
+the old handle for EJECT, MOUNT or UNLOAD to close; DOS failing every
+close (a refused image's and the old one's both kept; insertion, MOUNT
+and UNLOAD then refused; all closed when DOS closes again, and nothing
+left open after UNLOAD); an insertion refused for each way sharing can
+fail to be shown enforced; a second FAT copy differing where a
+checksum of its sectors would not; and, with VFDX, each of the safe
+point's conditions, cancellation, and the caller's state (D12).
 
 Where the safe point comes in an installer's run: it waits for "insert
 disk 2" in INT 16h or INT 21h AH=08h; the chooser records the image;

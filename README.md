@@ -30,7 +30,7 @@ the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(5,984 bytes) as a read-only block device with two units:
+(6,576 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\DISK1.IMG    put an image in A:
     VFD MOUNT B: C:\IMAGES\DISK2.IMG    and another in B:
@@ -44,7 +44,7 @@ the tool the issue asks for:
     VFD --help, VFD --version
 
     A: is C:\IMAGES\DISK1.IMG, 2880 sectors in 1 extents on C:, read-only
-    VFD installed, resident 5984 bytes
+    VFD installed, resident 6576 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -79,17 +79,22 @@ M8.
 prompt now: VFD only records the image, then puts it in at the next
 *safe point*, the start of the next DOS call made while DOS is idle
 (at the prompt, right away). There it opens and holds the image, checks
-it as `MOUNT` does (but for a spot check of each piece instead of a
-compare of every sector, so a change is quick), and the drive reports a
+it as `MOUNT` does, SHARE included (but for a spot check of each piece
+instead of a compare of every sector, so a change is quick), and the
+drive reports a
 changed disk, so DOS rereads it, whatever its format. A missing or
 damaged image leaves the drive empty, and `STATUS` says why:
 
     A: is empty: cannot open 'C:\IMAGES\GONE.IMG'
 
 A program can ask for the same through INT 2Fh (AX=D601h, BL = the
-drive, DS:SI = the image's full name), even from an interrupt handler;
-a read in progress always finishes from the disk it started on. A file
-left open on the old disk reads the new one, as with a real floppy.
+drive, DS:SI = the image's full name), even from an interrupt handler,
+cancel it (AX=D602h) or ask how it stands (AX=D603h; design.md,
+"Catalog"); a read in progress always finishes from the disk it started
+on. A file left open on the old disk reads the new one, as with a real
+floppy. If DOS will not close an image VFD is done with, VFD keeps its
+handle, tries again at the next change, and refuses to change the drive
+until it can: `STATUS` says so.
 
 Exit status: 0 done, 1 bad usage, 2 the operation failed. Every message
 goes to standard output.
@@ -153,7 +158,12 @@ same disk, it checks:
   leaving the drive empty with the reason in `STATUS`; an image
   overwritten on the host between changes read as it is now; a change
   asked for in the middle of a read (`MIDSWAP`), which finishes from the
-  old disk; a file open on the old disk; a close DOS fails at the change;
+  old disk; a file open on the old disk; closes DOS fails, once or every
+  time, with every handle kept until closed; SHARE checked at every
+  change; FAT copies compared exactly;
+- the insertion call and its safe point (`VFDX`): each condition that
+  defers it, the caller's flags, registers, PSP, extended error and
+  INT 23h/24h kept, a cancelled insertion;
 - an image on a VFD drive (directly or through `SUBST`) refused; the
   single-drive alias `B:` refused with a file open through it; BPBs with
   a geometry not the format's refused;
@@ -198,15 +208,20 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   INT 25h
 - `tests/rdsecs.asm`: test helper that reads a whole drive through INT
   25h into a file
-- `tests/fault.asm`: test helper that makes DOS misbehave (fakes SHARE,
-  refuses an open, raises critical errors, fails a close or a free)
+- `tests/fault.asm`: test helper that makes DOS misbehave (fakes SHARE
+  or its absence, refuses an open, raises critical errors, fails closes
+  or a free, calls DOS from inside a BIOS disk call) and records the
+  flags DOS is called with
 - `tests/fatpoke.py`: test helper that damages a file's chain in a FAT
+  (or makes its copies differ)
 - `tests/dosdump.asm`: test helper that writes DOS's drive tables
   (list of lists, CDS, DPB chain, INT 2Fh) to a file
 - `tests/bufs.asm`: test helper that counts DOS's buffers holding a
   drive's sectors
 - `tests/midswap.asm`: test helper that asks VFD for another disk in
   the middle of a long read
+- `tests/vfdx.asm`: test helper that drives VFD's INT 2Fh calls and its
+  safe point directly
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan
