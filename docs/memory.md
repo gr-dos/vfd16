@@ -1,9 +1,9 @@
 # Memory
 
-## VFD.COM, measured (M6)
+## VFD.COM, measured (M7)
 
-`VFD.COM` stays resident in **11,328 bytes** of conventional memory,
-serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  002C40
+`VFD.COM` stays resident in **12,064 bytes** of conventional memory,
+serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  002F20
 Program`, and the CI test checks that line against the size VFD
 reports. It allocates no EMS, XMS or upper memory, frees its
 environment and closes its standard handles before going resident. It
@@ -27,12 +27,13 @@ keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 | The catalog: 64 images × 12 (name, format); the directory (68); the chooser's state, the path it builds (82), a line, the format names; M6: the hotkey's modifiers, 32 keys typed ahead, the toggles | 1,099 |
 | The screen under the chooser (40 × 17 cells × 2) | 1,360 |
 | The chooser's stack (interrupts nest on it while it waits for a key) | 512 |
-| Stack (the driver's, and the safe point's: they never run at once) | 512 |
+| Stack (the driver's, and the safe point's: M7, the driver nested below the safe point when its AH=0Dh writes a `--rw` drive's dirty buffers, 256 more) | 768 |
+| M7, writes: the driver's write path and the check of the host drive's driver before each write; at an insertion, the check for files open to write, DOS's buffers written, the date stamp; the scan of open files (moved from the transient part, 97), the date stamp (58), the open's mode and the read-only check; per drive, two flags; the host request's command, the scan's filter; where the safe point's stack ends, for the driver nested under it | 480 |
 | Jump to the transient part, alignment, rounding to a paragraph | 10 |
-| **Total** | **11,328** |
+| **Total** | **12,064** |
 
 M1's prototype took 2,112 bytes, M2's one-drive VFD 2,160, and M3's
-two-drive VFD 3,040, M4's 6,576, M5's 10,944. M6 adds 384: the configurable hotkey and the keyboard state the chooser keeps (32 keys typed ahead, the BIOS's buffer checked before it is touched). M5 added 4,368 for the chooser:
+two-drive VFD 3,040, M4's 6,576, M5's 10,944, M6's 11,328. M7 adds 736 for writes: 480 of code and state, and 256 of stack (above). M6 added 384: the configurable hotkey and the keyboard state the chooser keeps (32 keys typed ahead, the BIOS's buffer checked before it is touched). M5 added 4,368 for the chooser:
 its code, the catalog, the screen it covers and a stack of its own. M4
 added 3,536: the checks, moved from the
 transient part so that the safe point can run them, the safe point
@@ -68,7 +69,7 @@ the text-mode chooser:
 | Screen save under the popup (40 × 17 cells × 2) | 1,360 | measured (M5); the program can't be asked to redraw, so it must be saved |
 | Restore information (CDS, DPB link, NUMIO, vectors) | 2 × 100 + 44 | |
 | Stacks: the driver's and safe point's, and the chooser's | 1,024 | measured (M5): the chooser waits for keys with interrupts nesting on its stack, while the driver may be called |
-| **Total** | **≈ 11 KB** | M6 measures 11,328 with everything but writes; M4 had revised the estimate from 8.2 KB to 9.6 KB (the checks cost more), and M5 to 11 KB (a stack of the chooser's own, and the saved screen kept whole) |
+| **Total** | **≈ 11 KB** | M7 measures 12,064 with writes, M6 11,328 with everything but writes; M4 had revised the estimate from 8.2 KB to 9.6 KB (the checks cost more), and M5 to 11 KB (a stack of the chooser's own, and the saved screen kept whole) |
 
 Outside VFD: **SHARE** is required (D9), and takes 6,304 bytes on
 GR-DOS. Each mounted image holds one SFT entry

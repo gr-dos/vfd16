@@ -23,7 +23,8 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
+#   wrsecs, wfail, drvstub, wbcache) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -51,6 +52,7 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
+         "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
          "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
@@ -449,7 +451,8 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace \
+         dirty wrsecs wfail drvstub wbcache; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -2260,6 +2263,369 @@ says 15 "teardown saw 00 keys"
 says 16 "keys 1E 1C 30 31 32"
 says 16 "teardown saw 00 keys"
 rc 17 0
+cd ..
+
+# ------------------------------------------------------------------
+# Read-write mounts (M7; design.md, D7, D11, "Writable media").  Every
+# image written is a scratch copy made here.  RW holds W1 (1.44M, as
+# DISK1), W2 (360K), WF (for the host's write failure), NW (never
+# written), RO (read-only attribute); RWD two 360K images for the
+# chooser; RW\SRC the files copied in.  The images' dates are 2000-01-01,
+# so that a written one's new date shows.  BUFFERS=60, so that DOS's
+# buffers would keep image sectors if MOUNT did not drop them (S5).
+head -c 30000 /dev/urandom > n1.dat
+head -c 7000 /dev/urandom > n2.dat
+head -c 1536 /dev/urandom > secs.bin
+head -c 32768 /dev/urandom > frag.bin
+mformat -C -f 1440 -v W1 -i w1.img :: &&
+mcopy -i w1.img one.dat ::ONE.DAT &&
+mmd -i w1.img ::DIR &&
+mcopy -i w1.img two.dat ::DIR/TWO.DAT || exit 2
+mformat -C -f 360 -v W2 -i w2.img :: &&
+mcopy -i w2.img only2.dat ::ONLY2.DAT || exit 2
+mformat -C -f 1440 -v WF -i wf.img :: || exit 2
+mformat -C -f 720 -v NW -i nw.img :: &&
+mcopy -i nw.img two.dat ::TWO.DAT || exit 2
+cp w2.img ro.img
+mformat -C -f 360 -v D1 -i d1.img :: &&
+mformat -C -f 360 -v D2 -i d2.img :: || exit 2
+touch -d '2000-01-01 12:00' w1.img w2.img wf.img nw.img ro.img d1.img d2.img
+cp before.img rw.base.img
+rb="rw.base.img@@$HD_OFFSET"
+mmd -i "$rb" ::RW ::RW/SRC ::RWD || exit 2
+for f in W1 W2 WF NW RO; do
+    mcopy -m -i "$rb" "$(echo $f | tr A-Z a-z).img" "::RW/$f.IMG" || exit 2
+done
+mattrib -i "$rb" +r ::RW/RO.IMG || exit 2
+mcopy -m -i "$rb" d1.img ::RWD/D1.IMG && mcopy -m -i "$rb" d2.img ::RWD/D2.IMG &&
+mcopy -i "$rb" n1.dat ::RW/SRC/N1.DAT && mcopy -i "$rb" n2.dat ::RW/SRC/N2.DAT &&
+mcopy -i "$rb" secs.bin ::RW/SRC/SECS.BIN && mcopy -i "$rb" frag.bin ::RW/SRC/FRAG.BIN || exit 2
+printf 'FILES=30\r\nBUFFERS=60\r\n' > rwconfig.sys
+mcopy -o -i "$rb" rwconfig.sys ::CONFIG.SYS || exit 2
+
+# rwimg BOOT NAME: the image ::RW/NAME.IMG of BOOT's disk, to got.img
+rwimg() { rm -f got.img; mcopy -n -i "$1/hd.img@@$HD_OFFSET" "::RW/$2.IMG" got.img; }
+
+# The rw boot: refusals; DOS writes (create, copy, delete, rename,
+# directory) and INT 26h on a --rw W1; host access to it refused
+# (S4); a swap to W2 and back, EJECT and MOUNT again; DIRTY's disk
+# change with a file open to write (refused), then with a buffer of
+# W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3 (it goes
+# to W1, not W2); INT 26h across FRAG.IMG's extents; the
+# host's writes failing (WF); NW mounted --rw and ejected unwritten;
+# W1, ejected, copied through DOS (S5).
+mkdir -p rw
+cat > rw/steps.txt <<'EOS'
+vfd mount a: c:\rw\ro.img --rw >c:\o1.txt
+call rc 1
+vfd mount a: c:\rw\w1.img --rw --rw >c:\o2.txt
+call rc 2
+vfd mount a: c:\rw\w1.img >c:\o3.txt
+call rc 3
+wrtest a:\x.txt >c:\o4.txt
+vfd eject a: >nul
+vfd mount a: c:\rw\w1.img --rw >c:\o5.txt
+call rc 5
+vfd >c:\o6.txt
+hostop O c:\rw\w1.img >c:\o7.txt
+hostop W c:\rw\w1.img >c:\o8.txt
+hostop D c:\rw\w1.img >c:\o9.txt
+hostop R c:\rw\w1.img c:\rw\x.img >c:\o10.txt
+copy c:\rw\src\n1.dat a:\n1.dat >c:\o11.txt
+md a:\sub
+copy c:\rw\src\n2.dat a:\sub\n2.dat >c:\o12.txt
+del a:\one.dat
+ren a:\dir\two.dat three.dat
+echo hello>a:\hello.txt
+dir a: >c:\o13.txt
+copy a:\n1.dat c:\out\n1back.dat >c:\o14.txt
+copy a:\sub\n2.dat c:\out\n2back.dat >c:\o15.txt
+wrsecs a: 2870 c:\rw\src\secs.bin >c:\o16.txt
+call rc 16
+vfd mount a: c:\rw\w2.img --rw >c:\o17.txt
+call rc 17
+copy c:\rw\src\n2.dat a:\n2.dat >c:\o18.txt
+vfd mount a: c:\rw\w1.img --rw >c:\o19.txt
+copy a:\n1.dat c:\out\n1again.dat >c:\o20.txt
+vfd eject a: >c:\o21.txt
+call rc 21
+vfd mount a: c:\rw\w1.img --rw >c:\o22.txt
+dir a: >c:\o23.txt
+dirty a:\dirty.txt C:\RW\W2.IMG >c:\o24.txt
+vfd >c:\o25.txt
+vfd mount a: c:\images\frag.img --rw >c:\o26.txt
+call rc 26
+wrsecs a: 100 c:\rw\src\frag.bin >c:\o27.txt
+call rc 27
+rdsecs a: 1440 c:\out\fragback.bin >c:\o28.txt
+vfd mount a: c:\rw\wf.img --rw >c:\o29.txt
+wfail a:\fail.dat >c:\o30.txt
+vfd mount a: c:\rw\nw.img --rw >c:\o31.txt
+vfd eject a: >c:\o32.txt
+copy c:\rw\w1.img c:\out\w1copy.img >c:\o33.txt
+vfd unload >c:\o34.txt
+call rc 34
+EOS
+BASE=rw.base.img bootc rw
+cd rw || exit 2
+rc 1 2
+says 1 "cannot open the image to write (read-only, or open elsewhere) 'C:\\RW\\RO.IMG'"
+rc 2 1
+says 2 "unrecognized option"
+rc 3 0
+says 3 ", read-only"
+says 4 "refused"
+rc 5 0
+says 5 "A: is C:\\RW\\W1.IMG, 2880 sectors in"
+says 5 ", read-write"
+says 6 ", read-write"
+for k in 7 8 9 10; do
+    says $k "error"
+done
+says 13 "N1       DAT     30000"
+says 13 "SUB          <DIR>"
+says 13 "HELLO    TXT"
+lacks 13 "ONE      DAT"
+check "rw: N1.DAT read back through VFD" cmp -s OUT/N1BACK.DAT ../n1.dat
+check "rw: SUB\\N2.DAT read back through VFD" cmp -s OUT/N2BACK.DAT ../n2.dat
+says 16 "wrote 3"
+rc 17 0
+says 17 "A: is C:\\RW\\W2.IMG"
+check "rw: N1.DAT kept across a swap" cmp -s OUT/N1AGAIN.DAT ../n1.dat
+rc 21 0
+says 23 "N1       DAT     30000"
+says 23 "HELLO    TXT"
+says 24 "open: reason 14 pending 0"
+says 24 "marked 01"
+says 24 "dirty 01"
+says 24 "closed: reason 00 pending 0"
+says 25 "A: is C:\\RW\\W2.IMG"
+rc 26 0
+says 27 "wrote 64"
+says 28 "read 1440"
+says 30 "critical 00"
+lacks 30 "failed 00"
+says 32 "A: ejected"
+rc 34 0
+says 34 "VFD unloaded"
+echo "rw: DIRTY:"
+tr -d '\r' < O24.TXT | sed 's/^/    /'
+echo "rw: WFAIL:"
+tr -d '\r' < O30.TXT | sed 's/^/    /'
+
+# W1: what DOS and INT 26h wrote, and nothing else (an mtools reference
+# made from the same image by the same changes)
+rwimg . W1
+cp got.img w1got.img
+check "rw: W1 passes fsck.fat" fsck.fat -n w1got.img >w1fsck.log 2>&1
+cp ../w1.img ref.img
+mdel -i ref.img ::ONE.DAT &&
+mcopy -i ref.img ../n1.dat ::N1.DAT &&
+mmd -i ref.img ::SUB &&
+mcopy -i ref.img ../n2.dat ::SUB/N2.DAT &&
+mren -i ref.img ::DIR/TWO.DAT ::DIR/THREE.DAT &&
+printf 'hello\r\n' > hello.txt &&
+mcopy -i ref.img hello.txt ::HELLO.TXT || exit 2
+rm -rf wgot wref
+mkdir wgot wref
+mcopy -s -n -i w1got.img '::*' wgot/ 2>/dev/null
+mcopy -s -n -i ref.img '::*' wref/ 2>/dev/null
+check "rw: W1 has DIRTY.TX3 (DOS's dirty buffer, written before the swap), DIRTY's 100 bytes" \
+    sh -c "[ \$(wc -c < wgot/DIRTY.TX3) -eq 100 ] && head -c 10 wgot/DIRTY.TX3 | grep -q 'DIRTY DATA'"
+check "rw: W1 has no DIRTY.TX2" [ ! -e wgot/DIRTY.TX2 ]
+rm -f wgot/DIRTY.TX3
+check "rw: W1's files are the reference's" diff -r wgot wref
+check "rw: INT 26h's sectors in W1" \
+    sh -c "dd if=w1got.img bs=512 skip=2870 count=3 2>/dev/null | cmp -s - ../secs.bin"
+check "rw: W1 copied through DOS after EJECT is W1 (S5)" cmp -s OUT/W1COPY.IMG w1got.img
+check "rw: W1 is as long as it was" [ "$(wc -c < w1got.img)" -eq 1474560 ]
+for f in W1 W2 WF NW RO; do
+    a=$(mshowfat -i "../rw.base.img@@$HD_OFFSET" "::RW/$f.IMG")
+    b=$(mshowfat -i "hd.img@@$HD_OFFSET" "::RW/$f.IMG")
+    check "rw: $f.IMG keeps its clusters" [ "$a" = "$b" ]
+done
+check "rw: W1's date is when it was written, not 2000-01-01" \
+    sh -c "! mdir -i 'hd.img@@$HD_OFFSET' ::RW/W1.IMG | grep -q '2000-01-01'"
+# W2: N2.DAT, and none of DIRTY's data: it was for W1
+rwimg . W2
+check "rw: W2 passes fsck.fat" fsck.fat -n got.img >w2fsck.log 2>&1
+rm -rf w2got
+mkdir w2got
+mcopy -s -n -i got.img '::*' w2got/ 2>/dev/null
+check "rw: W2 has N2.DAT" cmp -s w2got/N2.DAT ../n2.dat
+check "rw: W2 has ONLY2.DAT" cmp -s w2got/ONLY2.DAT ../only2.dat
+check "rw: W2 has nothing of DIRTY's" sh -c "! ls w2got | grep -q DIRTY && ! grep -q 'DIRTY DATA' got.img"
+# FRAG: the 64 sectors INT 26h wrote across its extents, the rest as it was
+rm -f got.img
+mcopy -n -i "hd.img@@$HD_OFFSET" ::IMAGES/FRAG.IMG got.img
+cp ../frag.img fragref.img
+dd if=../frag.bin of=fragref.img bs=512 seek=100 conv=notrunc 2>/dev/null
+check "rw: FRAG.IMG has INT 26h's sectors, the rest unchanged" cmp -s got.img fragref.img
+check "rw: FRAG.IMG read back through INT 25h" cmp -s OUT/FRAGBACK.BIN fragref.img
+# NW and RO: never written: byte for byte, and their dates
+rwimg . NW
+check "rw: NW.IMG, mounted --rw, not written: unchanged" cmp -s got.img ../nw.img
+check "rw: NW.IMG's date unchanged" sh -c "mdir -i 'hd.img@@$HD_OFFSET' ::RW/NW.IMG | grep -q '2000-01-01'"
+rwimg . RO
+check "rw: RO.IMG unchanged" cmp -s got.img ../ro.img
+for f in DISK1 DISK2 PRE160; do
+    rm -f got.img
+    mcopy -n -i "hd.img@@$HD_OFFSET" "::IMAGES/$f.IMG" got.img
+    check "rw: $f.IMG unchanged" cmp -s got.img ../$(echo $f | tr 'A-Z' 'a-z').img
+done
+dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "rw: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+cd ..
+
+# The rwconf boot: the supported configuration's checks.  S1: with
+# FAULT making DOS say 5.00, --rw is refused (a read-only MOUNT is
+# not).  S2: with DRVSTUB's layer in C:'s DPB, --rw is refused; put
+# there after a --rw MOUNT, writes fail with write protect while reads
+# go on, and STATUS says why; taken away, writes work again.
+mkdir -p rwconf
+cat > rwconf/steps.txt <<'EOS'
+fault 4096 >c:\o1.txt
+vfd mount a: c:\rw\w1.img --rw >c:\o2.txt
+call rc 2
+vfd mount a: c:\rw\w1.img >c:\o3.txt
+call rc 3
+fault 0 >c:\o4.txt
+drvstub on c: >c:\o5.txt
+vfd eject a: >nul
+vfd mount a: c:\rw\w1.img --rw >c:\o6.txt
+call rc 6
+drvstub off c: >c:\o7.txt
+vfd mount a: c:\rw\w1.img --rw >c:\o8.txt
+call rc 8
+drvstub on c: >c:\o9.txt
+wrtest a:\x.txt >c:\o10.txt
+copy a:\one.dat c:\out\one.dat >c:\o11.txt
+vfd >c:\o12.txt
+drvstub off c: >c:\o13.txt
+wrtest a:\y.txt >c:\o14.txt
+vfd unload >c:\o15.txt
+call rc 15
+EOS
+BASE=rw.base.img bootc rwconf
+cd rwconf || exit 2
+rc 2 2
+says 2 "read-write mounts need a DOS version VFD has been tested on (4.00) 'C:\\RW\\W1.IMG'"
+rc 3 0
+says 3 ", read-only"
+says 5 "stub on"
+rc 6 2
+says 6 "read-write mounts need the host drive on IO.SYS's own driver 'C:\\RW\\W1.IMG'"
+says 7 "stub off"
+lacks 7 "stub off 0000"
+rc 8 0
+says 8 ", read-write"
+says 10 "refused"
+check "rwconf: reads go on through the layer" cmp -s OUT/ONE.DAT ../one.dat
+says 12 "writes refused: the host drive is no longer on IO.SYS's own driver"
+says 14 "created"
+rc 15 0
+rwimg . W1
+check "rwconf: W1 passes fsck.fat" fsck.fat -n got.img >w1fsck.log 2>&1
+check "rwconf: W1 has Y.TXT, not X.TXT" \
+    sh -c "mdir -i got.img ::Y.TXT >/dev/null 2>&1 && ! mdir -i got.img ::X.TXT >/dev/null 2>&1"
+dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "rwconf: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+cd ..
+
+# The rwcache boot (S3): WBCACHE, a write-back INT 13h cache, below
+# IO.SYS.  VFD's writes to W1 and DOS's to C: are all held in it; VFD
+# and DOS read them back through it; a MOUNT again compares W1 through
+# DOS and through the extents, both through the cache.  Flushed at the
+# end, the host has everything.
+mkdir -p rwcache
+cat > rwcache/steps.txt <<'EOS'
+wbcache >c:\o1.txt
+vfd mount a: c:\rw\w1.img --rw >c:\o2.txt
+call rc 2
+copy c:\rw\src\n1.dat a:\n1.dat >c:\o3.txt
+copy c:\rw\src\n2.dat c:\out\n2c.dat >c:\o4.txt
+copy a:\n1.dat c:\out\n1c.dat >c:\o5.txt
+vfd eject a: >c:\o6.txt
+vfd mount a: c:\rw\w1.img --rw >c:\o7.txt
+call rc 7
+copy a:\n1.dat c:\out\n1d.dat >c:\o8.txt
+vfd unload >c:\o9.txt
+call rc 9
+wbcache flush >c:\o10.txt
+wbcache flush >nul
+EOS
+BASE=rw.base.img bootc rwcache
+cd rwcache || exit 2
+says 1 "cache on"
+rc 2 0
+rc 7 0
+says 7 ", read-write"
+rc 9 0
+says 10 "flushed"
+lacks 10 "writes 0000"
+lacks 10 "hits 0000"
+check "rwcache: N1.DAT read back through VFD and the cache" cmp -s OUT/N1C.DAT ../n1.dat
+check "rwcache: N1.DAT after MOUNT again" cmp -s OUT/N1D.DAT ../n1.dat
+check "rwcache: C:'s file" cmp -s OUT/N2C.DAT ../n2.dat
+rwimg . W1
+check "rwcache: W1 passes fsck.fat" fsck.fat -n got.img >w1fsck.log 2>&1
+rm -f n1got.dat
+mcopy -n -i got.img ::N1.DAT n1got.dat 2>/dev/null
+check "rwcache: W1 has N1.DAT" cmp -s n1got.dat ../n1.dat
+dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "rwcache: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+cd ..
+echo "rwcache: $(tr -d '\r' < rwcache/O10.TXT 2>/dev/null)"
+
+# The rwboot boot: the rw boot's disk booted again.  W1 has what was
+# written to it.  B: --rw on RWD: the chooser says read-write, and D2,
+# chosen, takes a file; D1 stays as it was.
+mkdir -p rwboot
+cat > rwboot/steps.txt <<'EOS'
+vfd mount a: c:\rw\w1.img --rw >c:\o1.txt
+call rc 1
+copy a:\n1.dat c:\out\n1r.dat >c:\o2.txt
+copy a:\hello.txt c:\out\hellor.txt >c:\o3.txt
+vfd mount b: c:\rwd --rw >c:\o4.txt
+call rc 4
+fg wait r1 >c:\o5.txt
+copy c:\rw\src\n2.dat b:\n2.dat >c:\o6.txt
+vfd >c:\o7.txt
+vfd unload >c:\o8.txt
+call rc 8
+EOS
+cat > rwboot/keys.txt <<'EOS'
+wait r1
+key ctrl-alt-f12
+until VFD B:
+screen s1
+key down ret
+gone VFD B:
+key x
+EOS
+BASE=rw/hd.img KEYS=$work/rwboot/keys.txt bootc rwboot
+rm -f rw.base.img
+cd rwboot || exit 2
+rc 1 0
+check "rwboot: N1.DAT kept after a reboot" cmp -s OUT/N1R.DAT ../n1.dat
+check "rwboot: HELLO.TXT kept after a reboot" sh -c "tr -d '\r' < OUT/HELLOR.TXT | grep -qx hello"
+rc 4 0
+check "rwboot: the chooser says read-write" grep -q 'read-write' s1
+says 5 "key 2D"
+says 5 "screen kept"
+says 7 "B: is C:\\RWD\\D2.IMG"
+says 7 ", read-write"
+rc 8 0
+rm -f got.img
+mcopy -n -i "hd.img@@$HD_OFFSET" ::RWD/D2.IMG got.img
+rm -f n2got.dat
+mcopy -n -i got.img ::N2.DAT n2got.dat 2>/dev/null
+check "rwboot: D2, chosen, has N2.DAT" cmp -s n2got.dat ../n2.dat
+rm -f got.img
+mcopy -n -i "hd.img@@$HD_OFFSET" ::RWD/D1.IMG got.img
+check "rwboot: D1 unchanged" cmp -s got.img ../d1.img
+dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
+check "rwboot: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 cd ..
 
 # ------------------------------------------------------------------

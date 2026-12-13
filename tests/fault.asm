@@ -38,6 +38,8 @@
 ;        VFD's MOUNT opens the resident copy's handle), the next disk
 ;        reset (AH=0Dh) first raises a critical error that may only be
 ;        ignored, then is done as usual
+;  4096  the DOS version (INT 21h AH=30h) is 5.00 (BH FFh): a version VFD
+;        has not been tested on
 ;
 ; Always: the flags each INT 21h AH=0Bh call arrives with are recorded,
 ; and counted; INT 2Fh AX=D701h returns them in BX, the count in CX.
@@ -110,6 +112,14 @@ int21:  pushf                           ; the flags as they came
         popf
         jmp .chain
 .nrec:  popf
+        cmp ah, 30h                     ; 4096: DOS 5.00 (MS-DOS's OEM)
+        jne .psp
+        test word [cs:mode], 4096
+        jz .psp
+        mov ax, 0005h
+        mov bx, 0FF00h
+        xor cx, cx
+        iret
 .psp:   cmp ah, 50h
         jne .close
         xor byte [cs:inpsp], 1

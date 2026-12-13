@@ -6,15 +6,16 @@ floppy image files on a hard disk or CF card served as a real `A:` or
 drive while a program (an installer asking for disk 2) keeps running.
 The plan is [issue #1](https://github.com/gr-dos/vfd16/issues/1).
 
-**Status: M6, the hotkey.** `VFD.COM` serves raw floppy images
-as up to two read-only drives, `A:` and `B:` included, protects each
-image on the host while it is mounted, lists a directory of images and
-lets you change disks from a chooser that a configurable hotkey pops up
-over a running text-mode program, leaving its screen, cursor, page and
-keyboard state as they were (the disk change checked, at a safe point,
-seen by DOS as a disk change), and unloads, leaving DOS's drives as
-they were. Writable media and real-hardware testing are milestones M7
-and M8, so it is not yet the tool the issue asks for:
+**Status: M7, read-write.** `VFD.COM` serves raw floppy images
+as up to two drives, `A:` and `B:` included, read-only or (with
+`--rw`) writable in place, protects each image on the host while it is
+mounted, lists a directory of images and lets you change disks from a
+chooser that a configurable hotkey pops up over a running text-mode
+program, leaving its screen, cursor, page and keyboard state as they
+were (the disk change checked, at a safe point, seen by DOS as a disk
+change), and unloads, leaving DOS's drives as they were. Installers and
+real-hardware testing are milestone M8, so it is not yet the tool the
+issue asks for:
 
 - [`docs/design.md`](docs/design.md): the design decision record. It
   covers the architectures compared, the one chosen and why, drive
@@ -32,7 +33,7 @@ and M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(11,328 bytes) as a read-only block device with two units:
+(12,064 bytes) as a block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -44,13 +45,15 @@ and M8, so it is not yet the tool the issue asks for:
     VFD EJECT A:                        empty the drive
     VFD STATUS                          what is in each drive
     VFD UNLOAD                          give the drives back to DOS
+    VFD MOUNT A: C:\WORK\SILPHEED --rw  writable: the images chosen
+                                        are written in place
     VFD MOUNT A: C:\IMAGES\DISK1.IMG --replace
                                         take a real floppy drive's place
     VFD --help, VFD --version
 
     A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
     A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
-    VFD installed, resident 11328 bytes
+    VFD installed, resident 12064 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
@@ -78,8 +81,42 @@ about 6 KB), and `MOUNT` refuses without it. The image can't even be
 copied while it is mounted: `EJECT` it first. Tools that write the disk
 below DOS (CHKDSK /F, defragmenters, disk editors) must not be run while
 an image is mounted. It may be fragmented, in up to 64 pieces.
-Writes fail with "write protect". `CHKDSK` (without `/F`) works on a
-VFD drive. Writable images are milestone M7.
+Without `--rw`, writes fail with "write protect". `CHKDSK` (without
+`/F`) works on a VFD drive.
+
+### Writable images
+
+`MOUNT ... --rw` makes the drive writable, for every image put in it
+(by `MOUNT`, `INSERT` or the chooser, which then says `read-write` on
+its bottom line, as `STATUS` does). To make a drive that holds an
+image read-only writable, `EJECT` it first: VFD's own hold on the image
+keeps it from being opened to write. **Use working copies** of images
+you care about: writes go to the image file in place. DOS's file
+operations and absolute writes (INT 26h) on the drive go to the
+image's own sectors, through the host drive's driver, as reads do;
+nothing is ever allocated or extended, so the image keeps its size and
+its place on the host disk. A write is done when the host's driver
+returns it (a disk cache with delayed writes holds it until it flushes,
+as for any file). There is no protection against power loss in the
+middle of a write: the image is then like a floppy pulled out
+mid-write.
+
+Before a writable drive's disk changes (the chooser, `INSERT`,
+`MOUNT`, `EJECT`, `UNLOAD`), VFD has DOS write what it still holds for
+the drive to the image in it, so that nothing meant for one disk lands
+on the next, and refuses the change, keeping the disk in, while a file
+is open on the drive to write (`STATUS` says "A: kept its disk: files
+are open for writing on the drive"). A written image gets the date and
+time it was taken out.
+
+Writable mounts are allowed only where VFD can be sure that nothing
+else holds a copy of the image's sectors (design.md, D11): DOS 4.00 (as
+tested; other versions are refused), the host drive served by IO.SYS's
+own driver (not one a cache, compressor or disk manager has put in its
+place; checked again before every write: if one appears, writes fail
+with "write protect" and `STATUS` says why), SHARE, and an image file
+that is not read-only. Caches that hook INT 13h, below IO.SYS, are
+fine.
 
 ### The chooser
 

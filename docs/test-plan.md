@@ -389,46 +389,76 @@ them, so it cannot be emulated), physical lights and Insert's toggle
 which need a BIOS that reports no enhanced keyboard (M8, on an XT);
 modes 0, 2; 43 rows (EGA).
 
-### M7: read-write
+### M7: read-write (in CI now)
 
-- DOS file create, modify, delete and directory create on the virtual
-  drive. The image is checked with `fsck.fat` and compared to an mtools
-  reference.
-- BIOS-level writes via INT 26h.
-- Persistence across swap, eject and remount, and a reboot.
-- Read-only image file → write protect; a read-only mount → write
-  protect.
-- A swap with dirty DOS buffers for the drive: refused or deferred, and
-  never applied to the next image.
-- Host write failures (fdimg16's `fault.asm` approach, with INT 13h
-  faults injected on the host disk): errors reported, nothing written
-  elsewhere.
-- **Host coherence** (D11), each supported condition, on scratch
-  images only:
-  - S5: after a `--rw` MOUNT, the clean host buffers from the verify are
-    gone (change a sector through VFD, read it through a fresh DOS
-    handle after EJECT; and with many buffers, `BUFFERS=`, so they
-    would otherwise survive);
-  - S4: conflicting host access (open, COPY, delete, rename) refused
-    while mounted writable;
-  - S2: a stub driver-level layer in the host DPB, present at MOUNT:
-    refused; installed after MOUNT: writes fail with write protect,
-    reads go on, STATUS says why;
-  - S3: a write-back INT 13h cache built for the test, and any freely
-    redistributable cache: mixed DOS and VFD writes, then each image
-    and the host compared with the reference after the cache flushes;
-  - S1: an untested DOS version (faked version number): refused;
-  - a mount without SHARE, on a read-only image, or with the image
-    already open: refused;
-  - no case writes to the image before the first DOS write to the
-    virtual drive (the image is byte-identical after MOUNT and EJECT
-    with no writes);
-  - `fsck.fat` on the host after every case.
-- The scratch-file diagnostic, against the stub configurations above:
-  it reports the stub that hides writes, and changes nothing but its
-  own scratch file.
-- Unrelated images, files and host metadata unchanged; image length and
-  allocation unchanged.
+`tests/grdos.sh`, four boots on scratch images (`C:\RW`, `C:\RWD`, and
+FRAG.IMG), with `BUFFERS=60` so that DOS's buffers would keep image
+sectors if MOUNT did not drop them:
+
+- **`rw`**:
+  - refused: `--rw` on an image with the read-only attribute; `--rw`
+    twice. Read-only MOUNT: a file create gets write protect;
+  - `--rw` MOUNT, STATUS: `read-write`; host access to the image
+    (open for reading as COPY does, open for writing, delete, rename)
+    refused (S4);
+  - DOS on A:: copy in, a directory, a file into it, delete, rename,
+    `echo >`; DIR and copies back read what was written; INT 26h
+    (WRSECS) writes 3 sectors;
+  - persistence across a swap to W2 and back, and EJECT and MOUNT;
+  - DIRTY: a disk change asked for with a file open to write is
+    refused (reason 14h), the image kept; with the file closed and
+    renamed, and its entry renamed again in DOS's buffer of the
+    directory, marked dirty and not written (MS-DOS 4 writes its
+    buffers at a close and a rename, so DIRTY leaves one dirty
+    itself), it goes ahead;
+  - INT 26h writes 64 sectors across FRAG.IMG's extents; INT 25h
+    reads them back;
+  - WFAIL: every host disk write failing (INT 13h AH=03h): the
+    critical error is A:'s, the writes fail;
+  - NW mounted `--rw` and ejected unwritten;
+  - W1, ejected, copied through DOS (S5).
+  
+  Then on the host: W1's files are an mtools reference's (the same
+  changes made with mtools), DIRTY's file is there under the name only
+  DOS's dirty buffer had (DIRTY.TX3), INT 26h's sectors
+  are; `fsck.fat` passes on W1, W2 and C:; W2 has its new file and
+  nothing of DIRTY's; FRAG.IMG is the original with INT 26h's sectors;
+  NW, RO and the read-only images are byte-identical, NW's date
+  unchanged and W1's changed; every image's length and clusters on C:
+  unchanged; the copy of W1 made through DOS is W1.
+- **`rwconf`** (the supported configuration's checks): S1, FAULT making
+  DOS say 5.00: `--rw` refused, a read-only MOUNT not; S2, DRVSTUB's
+  forwarding layer in C:'s DPB: `--rw` refused; put there after a
+  `--rw` MOUNT: a write gets write protect, reads go on through it,
+  STATUS says why; taken away: writes work again.
+- **`rwcache`** (S3): WBCACHE, a write-back INT 13h cache built for the
+  test, below IO.SYS: VFD's writes to W1 and DOS's to C: held in it,
+  read back through it by VFD and DOS; MOUNT again verifies W1 through
+  DOS and through the extents, both through the cache; flushed at the
+  end, W1 and C: on the host have everything, `fsck.fat` clean.
+- **`rwboot`**: the `rw` boot's disk booted again: W1 has what was
+  written (a reboot); B: mounted `--rw` on a directory: the chooser's
+  bottom line says read-write; D2 chosen takes a file, D1 unchanged.
+
+Each safeguard was checked against a mutant, a VFD with it taken out,
+which these boots fail: no check for files open to write before a
+change (DIRTY's first change goes ahead); no flush before it (the
+renamed entry is not in W1, W2 does not go in); no check of the host's
+driver before a write (DRVSTUB's layer gets the write); no date stamp;
+the write's command left in place after a write (the checks' reads of
+the host's FAT become writes: C: and W2 corrupted, as M7's development
+first found); the driver nested under the safe point at its stack's
+top, or right at the safe point's last DOS call (over the registers
+DOS saved there: both hang); the hand-over without the owner changed
+(MOUNT's exit closes the image: the host gets it). One mutant survives
+by design: without the AH=0Dh right after MOUNT's verify, MOUNT's
+later one (after the resident copy's open) still invalidates DOS's
+buffers before the first write (S5).
+
+Not tested here: the scratch-file diagnostic (left for M8, where real
+caches and disk managers are evaluated on hardware); a freely
+redistributable INT 13h cache (none chosen yet); MS-DOS 3.30 and 5.00
+(S1 lists 4.00 only); power loss.
 
 ### M8: installers and hardware
 
