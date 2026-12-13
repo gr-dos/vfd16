@@ -1541,6 +1541,13 @@ fg narrow n1 >c:\o32.txt
 fg short n2 >c:\o33.txt
 fg offset n3 >c:\o34.txt
 fg page n4 >c:\o35.txt
+fg bda c1 487=00 462=03 44e=3000 44c=1000 >c:\o50.txt
+fg bda c2 487=00 462=04 44e=4000 44c=1000 >c:\o51.txt
+fg bda m1 m7 487=00 >c:\o52.txt
+fg bda m2 m7 487=00 462=01 44e=1000 >c:\o53.txt
+fg bda p1 44c=f00 >c:\o54.txt
+fg bda p2 462=01 44e=800 >c:\o55.txt
+kbspy hold >c:\o56.txt
 kbspy report >c:\o36.txt
 vfd mount a: c:\catx >c:\o37.txt
 call rc 37
@@ -1684,6 +1691,64 @@ key ctrl-alt-f12
 sleep 2
 screen s14
 key x
+# c1, m1: a CGA's last page (3, at 3000h, in its 16K), an MDA's only
+# page (mode 7, its 4K), as the BIOS data says (no EGA's state): the
+# chooser opens there; c2, m2: a page past them, p1: a page size too
+# small for the screen, p2: a page start that is not page x size:
+# declined
+wait c1
+at bb000
+key ctrl-alt-f12
+until VFD A:
+screen s21
+key esc
+gone VFD A:
+at b8000
+key x
+wait c2
+key ctrl-alt-f12
+sleep 2
+screen s22
+key x
+wait m1
+at b0000
+key ctrl-alt-f12
+until VFD A:
+screen s23
+key esc
+gone VFD A:
+at b8000
+key x
+wait m2
+at b0000
+key ctrl-alt-f12
+sleep 2
+screen s24
+at b8000
+key x
+wait p1
+key ctrl-alt-f12
+sleep 2
+screen s25
+key x
+wait p2
+key ctrl-alt-f12
+sleep 2
+screen s26
+key x
+# h1: the hotkey while VFD holds the chooser off (inside an INT 13h
+# call): VFD's wait sleeps meanwhile, and the key typed is read; h2:
+# once out, the chooser opens
+wait h1
+key ctrl-alt-f12
+sleep 3
+screen s27
+key a
+wait h2
+until VFD A:
+key esc
+gone VFD A:
+key x
 # k2, w9: no hotkey (the BIOS does not call INT 15h AH=4Fh, not an XT):
 # FG gets Ctrl+Alt+F12 itself
 wait k2
@@ -1781,6 +1846,27 @@ for k in 32 33 34 35; do
     check "chooser: declined (s$n)" sh -c "! grep -q 'VFD A:' s$n"
     n=$((n + 1))
 done
+# the adapter's memory and the page, as the BIOS data says
+for k in 50 51 52 53 54 55; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+done
+check "chooser: on a CGA's page 3" grep -q 'VFD A:' s21
+check "chooser: on an MDA" grep -q 'VFD A:' s23
+for n in 22 24 25 26; do
+    check "chooser: declined (s$n)" sh -c "! grep -q 'VFD A:' s$n"
+done
+# held off: asleep, not polling; the key read; then the chooser
+says 56 "held: key 1E61"
+says 56 "then: key 2D"
+check "chooser: held off while VFD is busy" sh -c "! grep -q 'VFD A:' s27"
+check "chooser: a wait held off sleeps (a peek a tick or so)" sh -c '
+    l=$(tr -d "\r" < O56.TXT | grep "^held:")
+    p=$(echo "$l" | sed "s/.*peeks \([0-9]*\).*/\1/")
+    t=$(echo "$l" | sed "s/.*ticks \([0-9]*\).*/\1/")
+    [ "$t" -ge 40 ] && [ "$p" -le $((t * 3 + 20)) ]'
 # a directory that cannot be read: nothing changes
 rc 37 0
 rc 38 2

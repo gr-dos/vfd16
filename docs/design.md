@@ -801,8 +801,15 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   waiting is seen at once. A key or the hotkey arriving between the
   BIOS's answer and the halt is not left to the next timer tick: with
   interrupts off, VFD looks again at the BIOS's buffer (its head and
-  tail, BDA 41Ah and 41Ch) and at the hotkey's flag, and halts with
+  tail, BDA 41Ah and 41Ch) and at whether the chooser could open now
+  (the hotkey pressed and nothing holding it off), and halts with
   `STI; HLT`, which lets an interrupt in only once the halt has begun.
+  A hotkey held off (VFD's driver or INT 13h busy, an insertion or a
+  VFD command running) does not keep the loop awake: it sleeps, and
+  each interrupt wakes it to look again (*verified*: a key wait made
+  from inside an INT 13h call, with the hotkey pending, asks the BIOS
+  about once a timer tick, reads the key typed, and the chooser opens
+  at the next wait once out).
   With no directory mounted every INT 16h call goes straight to the
   BIOS. Keys read through VFD, with and without a catalog, are those
   read without it, extended keys included, with the same registers and
@@ -817,11 +824,16 @@ M5 (*verified* in QEMU, typed at through its keyboard):
   video memory nor the cursor, unless the screen fits it: at least 40
   columns (BDA 44Ah) and 17 rows (BDA 484h plus one, where the BIOS
   keeps it: an EGA or later, which BDA 487h shows; else 25, as a CGA or
-  MDA BIOS has), a page from 0 to 7, and the page (from its start, BDA
-  44Eh, even, for rows × columns cells) ending inside the 32K of the
-  video segment, no offset wrapping (*verified*, with the BIOS data
-  made to say 39 columns, 16 rows, a page starting at 7062h, and page
-  8). Other layouts, such as 40 columns or 43 and 50 rows, are drawn
+  MDA BIOS has), a page from 0 to 7, a page size (BDA 44Ch) that holds
+  rows × columns cells, a page start (BDA 44Eh) that is the page times
+  that size, as the BIOS puts it, and even, and the page ending inside
+  the adapter's memory: 32K on an EGA or later (BDA 487h), else 16K for
+  a CGA (B800h) or 4K for an MDA (B000h); every product and sum checked
+  for overflow (*verified*, with the BIOS data made to say 39 columns,
+  16 rows, a page starting at 7062h, page 8, a page size too small, a
+  page start that is not page × size, and, with no EGA state, a CGA's
+  page 4 and an MDA's page 1, refused; a CGA's page 3 and an MDA's page
+  0, in a real mode 7, opened). Other layouts, such as 40 columns or 43 and 50 rows, are drawn
   where they fit; M6 tests them. It saves the 40 x 17 cells under the
   popup, centred on the active page, and the cursor's position and
   shape, hides the cursor, and puts all of them back (*verified*: the

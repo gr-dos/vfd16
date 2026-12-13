@@ -20,6 +20,11 @@
 ;   FG OFFSET marker  rows) than the chooser, or the page starting too
 ;   FG PAGE marker    near the end of video memory (7062h), or page 8,
 ;                     while it waits (put back before it says anything)
+;   FG BDA marker [M7] addr=value ...
+;                     as WAIT, with the BIOS data area (segment 0) at
+;                     each hex addr made value (a byte if value has two
+;                     digits or fewer, else a word) while it waits;
+;                     with M7, in video mode 7 (B000h) instead of 3
 ;   FG KEYS marker    read 8 keys, 4 with INT 16h AH=10h and 4 with
 ;                     AH=00h, with known registers and flags (CF PF AF
 ;                     ZF SF OF): for each, "10h: AX flags F, registers
@@ -46,6 +51,10 @@
         cmp al, ' '
         jne .end
 .cr:    mov byte [si - 1], 0
+        cmp al, 13
+        je .norest
+        mov [rest], si                  ; what follows the marker
+.norest:
         mov di, [cmd]
         mov ax, [di]
         cmp ax, 'WA'
@@ -56,6 +65,8 @@
         je graph
         cmp ax, 'KE'
         je keys
+        cmp ax, 'BD'
+        je bda
         mov bx, 044Ah                   ; NARROW: 39 columns
         mov cx, 39
         cmp ax, 'NA'
@@ -107,6 +118,105 @@ gput:   xor ax, ax
         mov ax, [gold]
         mov [es:bx], ax
 nop_:   ret
+
+; ---- BDA --------------------------------------------------------------
+bda:    mov si, [rest]
+        test si, si
+        jz .go
+.tok:   call skip
+        lodsb
+        cmp al, 13
+        je .go
+        cmp al, 0
+        je .go
+        and al, 0DFh
+        cmp al, 'M'                     ; M7
+        jne .ent
+        lodsb
+        mov ax, 0007h
+        int 10h
+        mov word [vseg], 0B000h
+        jmp .tok
+.ent:   dec si
+        call hexw                       ; addr
+        mov bx, [nent]
+        shl bx, 1
+        mov [eaddr + bx], ax
+        lodsb                           ; '='
+        call hexw
+        mov [eval + bx], ax
+        mov al, 2
+        cmp cl, 2
+        ja .w
+        mov al, 1
+.w:     shr bx, 1
+        mov [esize + bx], al
+        inc word [nent]
+        jmp .tok
+.go:    mov word [prewait], eset
+        mov word [postwait], eput
+        call waitkey
+        cmp word [vseg], 0B000h
+        jne .ok
+        mov ax, 0003h
+        int 10h
+.ok:    jmp ok
+
+; hexw: hex digits at SI -> AX, CL = how many
+hexw:   xor ax, ax
+        xor cl, cl
+.l:     mov dl, [si]
+        sub dl, '0'
+        cmp dl, 9
+        jbe .d
+        and dl, 0DFh
+        sub dl, 'A' - '0' - 10
+        cmp dl, 10
+        jb .e
+        cmp dl, 15
+        ja .e
+.d:     push cx
+        mov cl, 4
+        shl ax, cl
+        pop cx
+        or al, dl
+        inc cl
+        inc si
+        jmp .l
+.e:     ret
+
+eset:   xor ax, ax
+        mov es, ax
+        xor bx, bx
+.l:     cmp bx, [nent]
+        jae .r
+        mov di, bx
+        shl di, 1
+        mov si, [eaddr + di]
+        mov ax, [es:si]
+        mov [eold + di], ax
+        mov ax, [eval + di]
+        cmp byte [esize + bx], 1
+        je .b
+        mov [es:si], ax
+        jmp .n
+.b:     mov [es:si], al
+.n:     inc bx
+        jmp .l
+.r:     ret
+eput:   xor ax, ax                      ; last first
+        mov es, ax
+        mov bx, [nent]
+.l:     test bx, bx
+        jz .r
+        dec bx
+        mov di, bx
+        shl di, 1
+        mov si, [eaddr + di]
+        mov ax, [eold + di]
+        mov [es:si], ax
+        jmp .l
+.r:     ret
 
 ; ---- KEYS -------------------------------------------------------------
 KFLAGS  equ 0AD7h                       ; CF PF AF ZF SF IF OF
@@ -189,8 +299,7 @@ keys:   call marker
 
 ; waitkey: the pattern, the cursor, the marker; a key; what changed
 waitkey:
-        mov ax, 0B800h
-        mov es, ax
+        mov es, [vseg]
         xor di, di
         mov cx, 16384
         xor bx, bx
@@ -236,8 +345,7 @@ waitkey:
         int 10h
         mov [cpos2], dx
         mov [cshape2], cx
-        mov ax, 0B800h
-        mov es, ax
+        mov es, [vseg]
         xor di, di
         mov si, scrbuf
         mov cx, 16384
@@ -421,6 +529,13 @@ puthex2:
 
 cmd:    dw 0
 mark:   dw 0
+rest:   dw 0
+vseg:   dw 0B800h
+nent:   dw 0
+eaddr:  times 8 dw 0
+eval:   times 8 dw 0
+eold:   times 8 dw 0
+esize:  times 8 db 0
 prewait: dw nop_
 postwait: dw nop_
 gaddr:  dw 0
@@ -442,7 +557,7 @@ cpos:   dw 0
 cshape: dw 0
 cpos2:  dw 0
 cshape2: dw 0
-s_usage: db 'fg: WAIT, INST, GRAPH, KEYS, NARROW, SHORT, OFFSET or PAGE and a marker', 13, 10, '$'
+s_usage: db 'fg: WAIT, INST, GRAPH, KEYS, BDA, NARROW, SHORT, OFFSET or PAGE and a marker', 13, 10, '$'
 s_nl:   db 13, 10, '$'
 s_key:  db 'key $'
 s_skept: db 'screen kept$'

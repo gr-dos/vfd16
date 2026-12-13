@@ -289,7 +289,19 @@ and checks the whole screen, the cursor and its shape afterwards.
 - **Screens the chooser does not fit** (FG NARROW, SHORT, OFFSET,
   PAGE: the BIOS data area made to say 39 columns, 16 rows, a page
   starting at 7062h, page 8, while FG waits): the hotkey changes no byte
-  of the 32K of video memory, nor the cursor.
+  of the 32K of video memory, nor the cursor. FG BDA sets any BIOS
+  data while it waits: with no EGA state (BDA 487h 0), a CGA's page 3
+  (3000h, the last in its 16K) and, in a real mode 7, an MDA's page 0
+  open the chooser there (read at B000h and BB000h); a CGA's page 4, an
+  MDA's page 1, a page size (44Ch) too small, and a page start that is
+  not page × size are refused, with all of video memory and the cursor
+  kept.
+- **A request held off** (KBSPY HOLD: a key wait from inside an INT
+  13h call, beneath VFD's hook, so that VFD's INT 13h count holds the
+  chooser off): the hotkey pressed meanwhile does not open it; VFD's
+  wait asks the BIOS about once a tick (at most 3 a tick, plus 20),
+  not continually; the key typed is read; once out, the next wait
+  opens the chooser.
 - **A lowercase name**: an image put in through INT 2Fh as
   `c:\cat2\d2.img` is marked and selected.
 - **Directories that cannot be read**: REFRESH of a removed directory;
@@ -304,8 +316,10 @@ and checks the whole screen, the cursor and its shape afterwards.
 
 Each of these was checked against VFD with the fix taken out (a
 mutant): flags changed in INT 15h and in INT 9, each bound of the
-screen dropped, names compared exactly, a REFRESH error ignored, the
-port 60h path used on any machine.
+screen dropped (columns, rows, page, the segment's end, the page size,
+the page start, the CGA's 16K, the MDA's 4K), names compared exactly,
+a REFRESH error ignored, the port 60h path used on any machine, a
+held-off request keeping the wait awake.
 
 What M5 does not test: the XT path (INT 9 looking at port 60h, on an
 IBM PC or XT); modes 0, 1, 2 and 7, other pages and row counts drawn;

@@ -19,6 +19,9 @@ line at a time:
     until TEXT     wait until the text screen (B800:0000, 80x25) shows
                    TEXT
     gone TEXT      wait until the text screen no longer shows TEXT
+    at ADDRESS     read the text screen at this hex address from now on
+                   (default b8000; b0000 for mode 7, b8000 + a page's
+                   start for another page)
     screen NAME    write the text screen to OUTDIR/NAME, a line a row:
                    "S|" when the row has a cell in attribute 70h (the
                    chooser's selected line), else " |", then the text
@@ -84,8 +87,11 @@ BOX = {0xC9: "+", 0xBB: "+", 0xC8: "+", 0xBC: "+", 0xCD: "=", 0xBA: "|",
        0x18: "^", 0x19: "v"}
 
 
+BASE = [0xb8000]
+
+
 def screen(mon):
-    out = mon.cmd("xp /2000hx 0xb8000")
+    out = mon.cmd("xp /2000hx 0x%x" % BASE[0])
     cells = []
     for line in out.splitlines():
         m = re.match(r"^\s*[0-9a-f]+:((?:\s+0x[0-9a-f]+)+)\s*$", line)
@@ -158,6 +164,8 @@ def main():
         elif op == "screen":
             with open(os.path.join(outdir, args[0]), "w") as f:
                 f.write("\n".join(screen(mon)) + "\n")
+        elif op == "at":
+            BASE[0] = int(args[0], 16)
         elif op == "sleep":
             time.sleep(float(args[0]))
         else:

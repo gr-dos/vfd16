@@ -17,6 +17,15 @@
 ;                       function (AH=E9h) with every arithmetic flag and
 ;                       DF set, and with none: did it arrive with those
 ;                       flags and registers?  The counts start again.
+;   KBSPY HOLD          from inside an INT 13h call (AH=E9h: KBSPY's,
+;                       beneath VFD's INT 13h hook, so that VFD holds
+;                       the chooser off), write "h1" to the debug port
+;                       and wait for a key (INT 16h AH=00h), counting
+;                       the AH=01h and 11h calls that reach KBSPY (VFD
+;                       asking the BIOS while it waits) and the timer
+;                       ticks; then, out of it, write "h2" and wait for
+;                       a key again.  Says "held: key XXXX, peeks N,
+;                       ticks T", "then: key XX"
 ;   KBSPY NOC0          INT 15h AH=C0h says INT 9 does not call AH=4Fh
 ;   KBSPY C0            it tells the truth again
 ;   KBSPY FAIL 4E code  the next search of a "*.*" (FindFirst, INT 21h
@@ -35,6 +44,9 @@ old9:   dd 0
 old15:  dd 0
 old16:  dd 0
 old21:  dd 0
+old13:  dd 0
+pk:     dw 0                            ; INT 16h AH=01h, 11h calls
+t0:     dw 0
 n9:     dw 0                            ; calls, and calls whose flags
 b9:     dw 0                            ; were changed
 n15:    dw 0
@@ -84,7 +96,35 @@ int9:   CHECK n9, b9
         jmp far [cs:old9]
 
 int16:  CHECK n16, b16
+        pushf
+        cmp ah, 01h
+        je .p
+        cmp ah, 11h
+        jne .c
+.p:     inc word [cs:pk]
+.c:     popf
         jmp far [cs:old16]
+
+int13:  pushf
+        cmp ah, 0E9h
+        je .hold
+        popf
+        jmp far [cs:old13]
+.hold:  popf
+        sti
+        push ds
+        xor bx, bx
+        mov ds, bx
+        mov word [cs:pk], 0
+        mov bx, [46Ch]
+        mov [cs:t0], bx
+        xor ah, ah
+        int 16h
+        mov cx, [46Ch]
+        sub cx, [cs:t0]
+        mov bx, [cs:pk]
+        pop ds
+        iret
 
 int15:  CHECK n15, b15
         pushf
@@ -205,6 +245,8 @@ main:   cld
         je fail
         cmp ax, 'RE'
         je report
+        cmp ax, 'HO'
+        je hold
 usage:  mov dx, s_usage
 die:    call puts
         mov ax, 4C02h
@@ -258,6 +300,13 @@ load:   mov ax, 0E9F0h
         int 21h
         mov [old21], bx
         mov [old21 + 2], es
+        mov ax, 3513h
+        int 21h
+        mov [old13], bx
+        mov [old13 + 2], es
+        mov ax, 2513h
+        mov dx, int13
+        int 21h
         mov ax, 2509h
         mov dx, int9
         int 21h
@@ -310,6 +359,53 @@ fail:   call find
         mov [es:f_ah], bl
 ok:     mov ax, 4C00h
         int 21h
+
+; ---- HOLD -------------------------------------------------------------
+hold:   call find
+        mov si, s_h1
+        call marker
+        mov ah, 0E9h
+        int 13h
+        mov [h_key], ax
+        mov [h_pk], bx
+        mov [h_tk], cx
+        mov si, s_h2
+        call marker
+        xor ah, ah
+        int 16h
+        mov [h_key2], ah
+        mov dx, s_held
+        call putsn
+        mov al, [h_key + 1]
+        call puthex2
+        mov al, [h_key]
+        call puthex2
+        mov dx, s_peeks
+        call putsn
+        mov ax, [h_pk]
+        call putdec
+        mov dx, s_ticks
+        call putsn
+        mov ax, [h_tk]
+        call putdec
+        call nl
+        mov dx, s_then
+        call putsn
+        mov al, [h_key2]
+        call puthex2
+        call nl
+        jmp ok
+
+; marker: the string at SI and a newline to port E9h
+marker: mov dx, 0E9h
+.l:     lodsb
+        test al, al
+        jz .nl
+        out dx, al
+        jmp .l
+.nl:    mov al, 10
+        out dx, al
+        ret
 
 ; ---- REPORT -----------------------------------------------------------
 report: call find
@@ -490,9 +586,19 @@ puthex2:
         int 21h
         ret
 
+h_key:  dw 0
+h_pk:   dw 0
+h_tk:   dw 0
+h_key2: db 0
+s_h1:   db 'h1', 0
+s_h2:   db 'h2', 0
+s_held: db 'held: key $'
+s_peeks: db ', peeks $'
+s_ticks: db ', ticks $'
+s_then: db 'then: key $'
 t_set:  dw 0
 t_sp:   dw 0
-s_usage: db 'kbspy: LOAD, REPORT, NOC0, C0, FAIL 4E code, FAIL 4F code n', 13, 10, '$'
+s_usage: db 'kbspy: LOAD, REPORT, HOLD, NOC0, C0, FAIL 4E code, FAIL 4F code n', 13, 10, '$'
 s_notld: db 'kbspy: not loaded', 13, 10, '$'
 s_already: db 'kbspy: already loaded', 13, 10, '$'
 s_loaded: db 'kbspy loaded$'

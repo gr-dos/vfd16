@@ -526,8 +526,11 @@ int16:  pushf
         pop ax
         pop ds
         jne .wait
-        cmp byte [cs:popreq], 0
-        jne .wait
+        call chooseok                   ; the chooser could open now?
+        je .wait                        ; (a request held off by
+                                        ; something busy waits, asleep:
+                                        ; each interrupt wakes the loop
+                                        ; to look again)
         sti                             ; interrupts on only as HLT runs:
         hlt                             ; one now wakes it
         jmp .wait
@@ -538,17 +541,7 @@ int16:  pushf
 ; It does no disk I/O and calls no DOS (D5), so DOS may be busy.  On its
 ; own stack; every register kept.
 trychoose:
-        cmp byte [cs:popreq], 0
-        je .r
-        cmp byte [cs:inchoose], 0
-        jne .r
-        cmp byte [cs:drvbusy], 0
-        jne .r
-        cmp byte [cs:busy13], 0
-        jne .r
-        cmp byte [cs:inwork], 0
-        jne .r
-        cmp byte [cs:cliact], 0
+        call chooseok
         jne .r
         pushf
         cli
@@ -590,6 +583,23 @@ trychoose:
         popf
 .r:     ret
 
+; chooseok: ZF if the hotkey was pressed and nothing stands in the way
+; of the chooser opening now (trychoose's conditions); else ZF clear.
+; Registers kept.
+chooseok:
+        cmp byte [cs:popreq], 0
+        je .no
+        push ax
+        mov al, [cs:inchoose]
+        or al, [cs:drvbusy]
+        or al, [cs:busy13]
+        or al, [cs:inwork]
+        or al, [cs:cliact]
+        pop ax
+        ret
+.no:    or sp, sp                       ; ZF clear (SP is never 0)
+        ret
+
 ; chooser: the popup.  Text modes only (0 to 3, and 7), on a screen
 ; and page it fits in: else nothing is touched.  The area under it, the cursor's position and
 ; shape are saved and put back.  Keys come from the BIOS (old16): Up,
@@ -624,23 +634,39 @@ chooser:
         mov cl, [es:484h]               ; (rows - 1)
         inc cl
         jz .no
-.rows:  cmp cl, CHGT                    ; CHGT at least
+.rows:  cmp cl, CHGT                    ; CHGT at least (CL kept below)
         jb .no
-        mov al, cl                      ; the page, from its start, must
-        xor ah, ah                      ; end in the 32K the segment has
-        mul word [vcols]                ; (no wrap of the offset)
+        mov al, cl                      ; the screen's bytes: within the
+        xor ah, ah                      ; page size the BIOS keeps (BDA
+        mul word [vcols]                ; 44Ch)
         test dx, dx
         jnz .no
         shl ax, 1
         jc .no
-        mov dx, [es:44Eh]
-        test dl, 1
-        jnz .no
-        add ax, dx
-        jc .no
-        cmp ax, 8000h
+        mov bx, [es:44Ch]
+        cmp ax, bx
         ja .no
-        mov [vstart], dx
+        mov al, [vpage]                 ; the page starts where the BIOS
+        xor ah, ah                      ; puts it (page x size, BDA 44Eh),
+        mul bx                          ; even, and ends inside the
+        test dx, dx                     ; adapter's memory: 32K on an EGA
+        jnz .no                         ; or later (BDA 487h), else 16K
+        cmp ax, [es:44Eh]               ; (CGA, B800h) or 4K (MDA, B000h)
+        jne .no
+        test al, 1
+        jnz .no
+        mov [vstart], ax
+        add ax, bx
+        jc .no
+        mov dx, 8000h
+        cmp byte [es:487h], 0
+        jne .lim
+        mov dx, 4000h
+        cmp word [vseg], 0B800h
+        je .lim
+        mov dx, 1000h
+.lim:   cmp ax, dx
+        ja .no
         sub cl, CHGT                    ; the popup's top left: centred
         shr cl, 1
         mov al, cl

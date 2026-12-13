@@ -31,7 +31,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(10,912 bytes) as a read-only block device with two units:
+(10,944 bytes) as a read-only block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -48,7 +48,7 @@ milestones M6 to M8, so it is not yet the tool the issue asks for:
 
     A: is C:\IMAGES\KQ4\DISK1.IMG, 1440 sectors in 1 extents on C:, read-only
     A: chooses from 'C:\IMAGES\KQ4': 4 images, Ctrl+Alt+F12
-    VFD installed, resident 10912 bytes
+    VFD installed, resident 10944 bytes
 
 On a machine with no floppy drive it becomes `A:` and `B:`, taking the
 place of the drives MS-DOS keeps for the missing floppies; beside a
