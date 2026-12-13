@@ -13,18 +13,18 @@ keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 | Part | Bytes |
 |---|---:|
 | PSP (kept by DOS's terminate-and-stay-resident call; it owns the images' handles) | 256 |
-| Device header, request pointer, saved stack, INT 2Fh, 21h and 13h vectors, InDOS pointer, busy flags, IO.SYS's driver, read state, request header and entry points for the host driver; the checks' work variables; the caller's extended error at a safe point; the pending insertion's full name (128); the count of insertions | 310 |
+| Device header, request pointer, saved stack, INT 2Fh, 21h and 13h vectors, InDOS pointer, busy flags, IO.SYS's driver, read state, request header and entry points for the host driver; the checks' work variables; the caller's extended error at a safe point; the pending insertion's full name (128); the count of insertions; up to three handles DOS would not close, kept until it does | 316 |
 | Per drive (× 2): 64 extents × 6 | 768 |
 | Per drive: the image's full path | 256 |
-| Per drive: BPB, host DPB pointer, image handle (and two DOS would not close, kept until it does), flags, pending insertion, reason refused | 100 |
+| Per drive: BPB, host DPB pointer, image handle, flags, pending insertion, reason refused | 96 |
 | Per drive: what attaching replaced, for UNLOAD: CDS entry, old DPB, chain link, NUMIO, order | 200 |
 | Per drive: its DPB | 80 |
-| Code: INT 2Fh (insert, cancel, query), INT 13h, the INT 21h safe point and insertion (with the SHARE check and the handles kept), strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 1,651 |
+| Code: INT 2Fh (insert, cancel, query), INT 13h, the INT 21h safe point and insertion (with the SHARE check and the handles kept), strategy, interrupt (with GET DEVICE PARAMETERS), image read, host read | 1,656 |
 | Code: the checks MOUNT and insertion share (SFT, BPB, FAT chain and copies, spot check) | 1,198 |
 | The standard formats, as BPBs | 210 |
 | Sector buffers: the first FAT and the boot sector; the other FATs and the spot check | 1,024 |
 | Stack (the driver's, and the safe point's: they never run at once) | 512 |
-| Jump to the transient part, alignment, rounding to a paragraph | 11 |
+| Jump to the transient part, alignment, rounding to a paragraph | 4 |
 | **Total** | **6,576** |
 
 M1's prototype took 2,112 bytes, M2's one-drive VFD 2,160, and M3's

@@ -93,7 +93,7 @@ cancel it (AX=D602h) or ask how it stands (AX=D603h; design.md,
 "Catalog"); a read in progress always finishes from the disk it started
 on. A file left open on the old disk reads the new one, as with a real
 floppy. If DOS will not close an image VFD is done with, VFD keeps its
-handle, tries again at the next change, and refuses to change the drive
+handle, tries again at the next change, and refuses to change a drive
 until it can: `STATUS` says so.
 
 Exit status: 0 done, 1 bad usage, 2 the operation failed. Every message
@@ -209,9 +209,9 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
 - `tests/rdsecs.asm`: test helper that reads a whole drive through INT
   25h into a file
 - `tests/fault.asm`: test helper that makes DOS misbehave (fakes SHARE
-  or its absence, refuses an open, raises critical errors, fails closes
-  or a free, calls DOS from inside a BIOS disk call) and records the
-  flags DOS is called with
+  or its absence, refuses an open, raises critical errors, also at a
+  disk reset, fails closes or a free, calls DOS from inside a BIOS disk
+  call) and records the flags DOS is called with
 - `tests/fatpoke.py`: test helper that damages a file's chain in a FAT
   (or makes its copies differ)
 - `tests/dosdump.asm`: test helper that writes DOS's drive tables

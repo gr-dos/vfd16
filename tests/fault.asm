@@ -34,6 +34,10 @@
 ;        DOS call while a BIOS disk call is in progress
 ;  1024  an open for reading, denying all (AX=3D10h), is made denying
 ;        none (3D40h): as if sharing were not enforced
+;  2048  once: after an open (AH=3Dh) made while another PSP is set (as
+;        VFD's MOUNT opens the resident copy's handle), the next disk
+;        reset (AH=0Dh) first raises a critical error that may only be
+;        ignored, then is done as usual
 ;
 ; Always: the flags each INT 21h AH=0Bh call arrives with are recorded,
 ; and counted; INT 2Fh AX=D701h returns them in BX, the count in CX.
@@ -50,6 +54,7 @@ old2f:  dd 0
 old13:  dd 0
 mode:   dw 0
 inpsp:  db 0                            ; 1: between AH=50h calls
+armed:  db 0                            ; 2048: an open was seen
 lastfl: dw 0                            ; flags of the last AH=0Bh call
 count0b: dw 0
 devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
@@ -109,8 +114,16 @@ int21:  pushf                           ; the flags as they came
         jne .close
         xor byte [cs:inpsp], 1
         jmp .chain
-.close: cmp ah, 3Eh
-        jne .free
+.close: cmp ah, 3Dh                     ; 2048: arm at an open in a pair
+        jne .cl
+        cmp byte [cs:inpsp], 0
+        je .open
+        test word [cs:mode], 2048
+        jz .open
+        mov byte [cs:armed], 1
+        jmp .open
+.cl:    cmp ah, 3Eh
+        jne .reset
         cmp byte [cs:inpsp], 0
         je .chain
         cmp bx, 0FFFFh                  ; (no file: VFD's known error)
@@ -125,6 +138,17 @@ int21:  pushf                           ; the flags as they came
 .ccrit: test word [cs:mode], 32
         jz .chain
         and word [cs:mode], ~32
+        push ax
+        mov ah, 26h                     ; ignore only
+        call crit
+        pop ax
+        jmp .chain
+.reset: cmp ah, 0Dh
+        jne .free
+        cmp byte [cs:armed], 0
+        je .chain
+        mov byte [cs:armed], 0
+        and word [cs:mode], ~2048
         push ax
         mov ah, 26h                     ; ignore only
         call crit
@@ -239,6 +263,7 @@ main:   mov si, 81h                     ; n
         mov ax, [num]
         mov [es:mode], ax
         mov byte [es:inpsp], 0
+        mov byte [es:armed], 0
         mov ax, 4C00h
         int 21h
 .inst:  mov ax, [num]

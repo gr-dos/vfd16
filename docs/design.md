@@ -469,11 +469,15 @@ When an image is chosen (D5), it goes in as an **insertion** (M4,
    not, the drive stays **empty**, with the reason for STATUS (and the
    chooser) to show: "A: is empty: cannot open 'C:\IMAGES\GONE.IMG'".
 5. Every handle VFD opens is kept until DOS closes it. One DOS will not
-   close (the old image's, or a refused image's) is kept for the drive,
-   and tried again first by the next insertion, MOUNT, EJECT or UNLOAD;
-   while one still will not close, each of those refuses to go on
-   (an insertion leaves the drive as it was, "DOS would still not close
-   an image that was in A:"), so no more pile up. STATUS says so.
+   close (the sharing probe's, a refused image's, the old image's, or
+   the resident copy's new handle when MOUNT backs out of a replacement
+   or an attachment) goes in a table of three in the resident part. The
+   next insertion, MOUNT, EJECT or UNLOAD closes them all first, and
+   goes on only if the table is then empty; since none adds more than
+   three, no entry is ever overwritten. While one still will not close,
+   each refuses (an insertion leaves the drive as it was, "DOS would
+   still not close an image VFD is done with"), so none pile up; STATUS
+   says "VFD still holds an image DOS would not close".
 
 The calls (INT 2Fh AH=D6h; each returns with the caller's flags, and
 the direction flag is never taken from the caller):

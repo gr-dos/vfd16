@@ -205,7 +205,13 @@ layouts, which VFD handles by version, are untested), and nanite's BIOS
   MOUNT and UNLOAD are refused too, STATUS says so; once DOS closes
   again the next insertion closes both first and goes on, and HOSTOP
   can open both images for writing. MOUNT over an image whose close
-  fails keeps it for EJECT. After UNLOAD, no image is left open.
+  fails keeps it for EJECT. Three handles at one insertion (FAULT 1024
+  + 128: the sharing probe opens, and nothing closes) are all kept and
+  later closed. A critical error at MOUNT's disk reset after the
+  resident open (new FAULT 2048), with that close failing too, for a
+  replacement (A: keeps its image) and an attachment (B: not attached,
+  DOS's tables byte-identical): the handle is kept, and closed by the
+  next MOUNT or EJECT. After UNLOAD, no image is left open.
 - **Sharing, at every insertion** (the `share` boot): refused when SHARE
   says it is not installed (FAULT 256), when the probe's open is
   refused for another reason (FAULT 2), and when it is not refused at

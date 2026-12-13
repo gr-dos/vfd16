@@ -101,8 +101,6 @@ struc S
 .oldlink:   resd 1              ; the link in the chain pointing at ours
 .oldcds:    resb 58h            ; DOS's CDS entry for the drive
 .dpb:       resb 40             ; the drive's DPB (DOS keeps it up to date)
-.leak:      resw 2              ; handles DOS would not close (FFFFh:
-                                ; none), kept until a close succeeds
 endstruc
 
 ; Why an image was refused (MOUNT) or an insertion failed: the transient
@@ -125,7 +123,7 @@ E_READFAT  equ 15
 E_READIMG  equ 16
 E_DIFFER   equ 17
 E_CRIT     equ 18
-E_CLEANUP  equ 19               ; an earlier image would still not close
+E_CLEANUP  equ 19               ; an image VFD is done with will still not close
 
         jmp main
 
@@ -152,6 +150,14 @@ indos:    dd 0                  ; DOS's InDOS flag (the critical error
                                 ; flag is the byte before it, DOS 3.1+)
 work:     db 0                  ; 1: an insertion is pending
 inserts:  dw 0                  ; insertions carried out (INT 2Fh AL=3)
+; handles of the resident PSP that DOS would not close (FFFFh: none),
+; kept until a close succeeds.  Every insertion, MOUNT, EJECT and
+; UNLOAD first closes them all, and goes on only if the table is empty;
+; then it adds at most NLEAK (an insertion: the sharing probe's handle,
+; a refused image's, the old image's; MOUNT: one), so no entry is ever
+; overwritten.
+NLEAK     equ 3
+leaks:    times NLEAK dw 0FFFFh
 inwork:   db 0                  ; 1: the safe point is running
 cliact:   db 0                  ; 1: a VFD command is running
 busy13:   db 0                  ; INT 13h calls in progress
@@ -490,15 +496,15 @@ rint24: mov byte [cs:rcrit], 1
         mov al, 3
 .r:     iret
 
-; insert: slot BP's ppath goes in.  First, any handle DOS would not
-; close before is closed: if one still will not, the insertion is
-; refused and the drive keeps its image (E_CLEANUP), so that no more
+; insert: slot BP's ppath goes in.  First, every handle DOS would not
+; close before (leaks) is closed: if one still will not, the insertion
+; is refused and the drive keeps its image (E_CLEANUP), so that no more
 ; handles pile up.  Then the image in the drive comes out, so that a
 ; refused one leaves the drive empty, never half switched; the new one
 ; is opened, its sharing checked (sharecheck, as MOUNT does) and it is
-; examined; the handle no longer used (the old image's, or a refused
-; new one's) is closed last, or kept in S.leak if DOS will not.  DS =
-; SS = CS.
+; examined; every handle no longer used (the probe's, if sharing let it
+; open; a refused image's; the old image's) is closed, or kept in leaks
+; if DOS will not: at most three, the table's size.  DS = SS = CS.
 insert:
         push cs
         pop es
@@ -562,26 +568,31 @@ insert:
         ret
 
 ; close_or_keep: close handle BX (of the current PSP; FFFFh: none); if
-; DOS will not, keep it in slot BP's S.leak.  insert calls it at most
-; twice, after retry_leaks has emptied S.leak, so there is room.
+; DOS will not, keep it in a free entry of leaks.  Callers start with
+; the table empty and add at most NLEAK (see leaks); were it full all
+; the same, nothing is overwritten.
 close_or_keep:
         cmp bx, 0FFFFh
         je .r
         mov ah, 3Eh
         int 21h
         jnc .r
-        lea si, [bp + S.leak]
-        cmp word [si], 0FFFFh
+        mov si, leaks
+.find:  cmp word [si], 0FFFFh
         je .keep
         inc si
         inc si
+        cmp si, leaks + NLEAK * 2
+        jb .find
+        ret
 .keep:  mov [si], bx
 .r:     ret
 
-; retry_leaks: close slot BP's kept handles.  CF if one still will not.
+; retry_leaks: close every handle in leaks (of the current PSP).  CF if
+; one still will not.
 retry_leaks:
-        lea si, [bp + S.leak]
-        mov cx, 2
+        mov si, leaks
+        mov cx, NLEAK
         clc
         pushf
 .l:     mov bx, [si]
@@ -1838,8 +1849,6 @@ cmd_mount:
         ; is sharing enforced (D9)?  The same check every insertion
         ; makes (sharecheck)
         mov bp, stg
-        mov word [stg + S.leak], 0FFFFh
-        mov word [stg + S.leak + 2], 0FFFFh
         mov dx, imgpath
         call sharecheck
         jnc .sft
@@ -1897,11 +1906,10 @@ cmd_mount:
 
         ; a drive VFD serves: change the image in it
 .same:  mov [rslot], bx
-        mov di, bx                      ; handles kept from before first:
-        call release_old                ; none may pile up
-        jnc .noleak
+        call release_leaks              ; handles kept from before first:
+        jnc .noleak                     ; none may pile up
         mov dx, m_oldopen
-        jmp fail_drive_close
+        jmp fail_close
 .noleak:
         call res_open                   ; the resident copy's own handle
         jnc .resopen
@@ -1914,7 +1922,7 @@ cmd_mount:
         cmp byte [criterr], 0           ; the new handle goes again, and
         je .commit                      ; the old image stays
         mov bx, [imghandle]
-        call res_close
+        call keep_res
         call crit_check
 .commit:
         push ds                         ; no insertion of its own pending
@@ -1930,12 +1938,8 @@ cmd_mount:
         cli
         rep movsb
         sti
-        push bx
-        call res_close                  ; closed only now: no gap
-        pop ax
+        call keep_res                   ; closed only now: no gap
         jnc .oldclosed
-        mov di, [rslot]                 ; kept, for EJECT, MOUNT, UNLOAD
-        mov [es:di + S.leak], ax        ; (S.leak is empty: see above)
         mov dx, m_closeold
         jmp .oldbad
 .oldclosed:
@@ -1978,6 +1982,11 @@ attach:
         call attach_check
         call attach_prepare
         mov es, [rseg]
+        call release_leaks              ; handles kept from before first
+        jnc .noleak
+        mov dx, m_oldopen
+        jmp fail_close
+.noleak:
         call res_open
         jnc .opened
         mov dx, m_noopen
@@ -1986,10 +1995,10 @@ attach:
         mov [imghandle], ax
         mov ah, 0Dh
         int 21h
-        cmp byte [criterr], 0
-        je .copy
+        cmp byte [criterr], 0           ; the slot is not taken, DOS's
+        je .copy                        ; tables are untouched
         mov bx, [imghandle]
-        call res_close
+        call keep_res
         call crit_check
 .copy:  mov si, stg                     ; the whole slot, then DOS's tables
         mov di, [rslot]
@@ -2153,8 +2162,6 @@ attach_check:
 .free:  ret
 
 attach_prepare:
-        mov word [stg + S.leak], 0FFFFh
-        mov word [stg + S.leak + 2], 0FFFFh
         ; keep DOS's CDS entry, for UNLOAD to put back
         push ds
         lds si, [cds]
@@ -2517,11 +2524,10 @@ cmd_eject:
         mov dx, m_crit
         jmp fail
 .eject: mov es, [rseg]
-        mov di, [rslot]
-        call release_old
+        call release_leaks
         jnc .noold
         mov dx, m_oldopen
-        jmp fail_drive
+        jmp fail
 .noold: push ds                         ; its pending insertion, if any
         mov bl, [drive]
         mov ax, MPX_ID << 8 | 2
@@ -2560,25 +2566,48 @@ cmd_eject:
         mov dx, m_notours
         jmp fail
 
-; release_old: close the handles slot DI (of copy ES) kept because DOS
-; would not close them (S.leak).  CF if one still will not.
-release_old:
+; release_leaks: close the handles the resident copy (ES) kept because
+; DOS would not close them (leaks).  CF if one still will not.
+release_leaks:
         push bx
         push si
-        lea si, [di + S.leak]
-        call .one
+        mov si, leaks
+.l:     mov bx, [es:si]
+        call res_close
         jc .r
+        mov word [es:si], 0FFFFh
         inc si
         inc si
-        call .one
+        cmp si, leaks + NLEAK * 2
+        jb .l
+        clc
 .r:     pop si
         pop bx
         ret
-.one:   mov bx, [es:si]
+
+; keep_res: close handle BX of the resident copy (ES); if DOS will not,
+; keep it in a free entry of leaks (MOUNT empties the table first, and
+; adds at most one).  CF if it was kept.
+keep_res:
+        push bx
         call res_close
-        jc .r1
-        mov word [es:si], 0FFFFh
-.r1:    ret
+        pop bx
+        jnc .r
+        push si
+        mov si, leaks
+.find:  cmp word [es:si], 0FFFFh
+        je .keep
+        inc si
+        inc si
+        cmp si, leaks + NLEAK * 2
+        jb .find
+        pop si
+        stc
+        ret
+.keep:  mov [es:si], bx
+        pop si
+        stc
+.r:     ret
 
 ; ----------------------------------------------------------------------
 ; VFD INSERT d: image -- what the chooser (M5) will do: the image goes
@@ -2649,7 +2678,7 @@ cmd_insert:
         cmp al, E_CLEANUP               ; the drive kept its image
         jne .why
         mov dx, m_cleanup
-        jmp fail_drive
+        jmp fail
 .why:   mov si, m_prefix                ; "vfd: MESSAGE 'NAME'", status 2
         call puts
         call reason_line
@@ -2708,16 +2737,6 @@ cmd_status:
 .done:  mov es, [rseg]                  ; "A: takes 'NAME' next"
         pop bx
         push bx
-        mov ax, [es:bx + S.leak]        ; handles DOS would not close
-        and ax, [es:bx + S.leak + 2]
-        cmp ax, 0FFFFh
-        je .noleak
-        mov al, [drive]
-        call putdrive
-        mov si, m_leaks
-        call puts
-        mov es, [rseg]
-.noleak:
         cmp byte [es:bx + S.pending], 0
         je .nopend
         mov al, [drive]
@@ -2736,7 +2755,18 @@ cmd_status:
 .next:  add bx, S_size
         cmp bx, slots + NSLOT * S_size
         jb .slot
-        mov al, 0
+        mov es, [rseg]                  ; handles DOS would not close
+        mov bx, leaks
+.leak:  cmp word [es:bx], 0FFFFh
+        jne .held
+        inc bx
+        inc bx
+        cmp bx, leaks + NLEAK * 2
+        jb .leak
+        jmp .end
+.held:  mov si, m_leaks
+        call puts
+.end:   mov al, 0
         jmp exit
 
 ; ----------------------------------------------------------------------
@@ -2872,12 +2902,11 @@ cmd_unload:
 .dslot: mov es, [rseg]                  ; if one will not close, it stays
         cmp byte [es:bx + S.order], 0   ; in, and UNLOAD stops (any drive
         je .dnext                       ; before it stays empty)
-        mov di, bx                      ; an earlier image first
-        call release_old
+        call release_leaks              ; images VFD is done with first
         mov al, [es:bx + S.drive]
         mov [drive], al
         mov dx, m_oldopen
-        jc .nogo
+        jc .nogo1
         push bx
         push ds                         ; its pending insertion, if any
         mov bl, al
@@ -2904,6 +2933,7 @@ cmd_unload:
         sti
         mov dx, m_noclose
 .nogo:  jmp fail_drive
+.nogo1: jmp fail
 .dnext: add bx, S_size
         cmp bx, slots + NSLOT * S_size
         jb .dslot
@@ -3029,14 +3059,6 @@ cds_of: les di, [lol]
         mul word [cdssize]
         add di, ax
         ret
-
-; fail_drive_close: close the image (handle), then fail_drive
-fail_drive_close:
-        push dx
-        mov bx, [handle]
-        mov ah, 3Eh
-        int 21h
-        pop dx
 
 ; fail_drive: "vfd: MESSAGE X:", status 2 (X: = drive)
 fail_drive:
@@ -3229,7 +3251,7 @@ m_readfat: db 'cannot read the FAT of the disk holding', 0
 m_readimg: db 'cannot read', 0
 m_differ:  db 'reading its sectors directly does not give the file', 0
 m_critins: db 'a disk error while it was checked', 0
-m_cleanup: db 'DOS would still not close an image that was in', 0
+m_cleanup: db 'DOS would still not close an image VFD is done with', 0
 errmsgs:   dw m_nosft, m_notlocal, m_selfhost, m_onvfd, m_secsize
            dw m_noshare, m_noprobe, m_noopen
            dw m_badsize, m_badbpb, m_nobpb, m_fragmented, m_badchain
@@ -3263,10 +3285,10 @@ m_notinst: db 'VFD is not installed', 13, 10, 0
 m_empty:   db ' is empty', 13, 10, 0
 m_emptyc:  db ' is empty: ', 0
 m_takes:   db " takes '", 0
-m_leaks:   db ' still holds an image DOS would not close (EJECT will try again)', 13, 10, 0
+m_leaks:   db 'VFD still holds an image DOS would not close (EJECT, MOUNT and UNLOAD try again)', 13, 10, 0
 m_insbusy: db 'another drive', 39, 's disk change is going on: try again', 0
 m_later:   db ' takes the image at the next safe point (DOS is busy)', 13, 10, 0
-m_oldopen: db 'cannot close an image that was in', 0
+m_oldopen: db 'DOS will not close an image VFD is done with', 0
 m_ejected: db ' ejected', 13, 10, 0
 m_is:      db ' is ', 0
 m_comma:   db ', ', 0

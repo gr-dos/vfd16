@@ -1158,6 +1158,36 @@ vfd eject a: >c:\o93.txt
 call rc 93
 vfd >c:\o94.txt
 hostop W c:\images\f1440.img >c:\o95.txt
+vfd insert a: c:\images\f720.img >c:\o100.txt
+call rc 100
+fault 1152 >nul
+vfd insert a: c:\images\f1440.img >c:\o101.txt
+call rc 101
+vfd >c:\o102.txt
+fault 0 >nul
+vfd insert a: c:\images\f720.img >c:\o103.txt
+call rc 103
+vfd >c:\o104.txt
+hostop W c:\images\f1440.img >c:\o105.txt
+dosdump c:\out\d3.txt
+fault 2176 >nul
+vfd mount b: c:\images\f160.img >c:\o108.txt
+call rc 108
+vfd >c:\o109.txt
+dosdump c:\out\d2.txt
+fault 0 >nul
+vfd mount b: c:\images\f160.img >c:\o115.txt
+call rc 115
+fault 2176 >nul
+vfd mount a: c:\images\f360.img >c:\o106.txt
+call rc 106
+vfd >c:\o107.txt
+fault 0 >nul
+vfd eject b: >c:\o110.txt
+call rc 110
+vfd >c:\o111.txt
+hostop W c:\images\f360.img >c:\o112.txt
+hostop W c:\images\f160.img >c:\o113.txt
 vfd insert a: c:\images\disk2.img >c:\o96.txt
 call rc 96
 fault 16 >nul
@@ -1167,6 +1197,7 @@ vfd unload >c:\o75.txt
 call rc 75
 hostop W c:\images\disk2.img >c:\o98.txt
 hostop W c:\images\f160.img >c:\o99.txt
+hostop W c:\images\f720.img >c:\o114.txt
 dosdump c:\out\d1.txt
 EOS
 } > swap/steps.txt
@@ -1220,7 +1251,7 @@ says 70 "Volume in drive A is F1440"
 rc 71 0
 says 72 "A: is C:\\IMAGES\\DISK1.IMG"
 rc 73 2
-says 73 "cannot close an image that was in A:"
+says 73 "DOS will not close an image VFD is done with"
 rc 74 0
 says 74 "A: ejected"
 # (F3) every handle VFD opens is kept until DOS closes it.  DOS fails
@@ -1231,15 +1262,15 @@ rc 80 0
 rc 81 2
 says 81 "BPB is damaged"
 says 82 "A: is empty: its boot sector's BPB is damaged"
-says 82 "A: still holds an image DOS would not close"
+says 82 "VFD still holds an image DOS would not close"
 rc 83 2
-says 83 "DOS would still not close an image that was in A:"
+says 83 "DOS would still not close an image VFD is done with"
 says 84 "A: is empty"
-says 84 "A: still holds an image DOS would not close"
+says 84 "VFD still holds an image DOS would not close"
 rc 85 2
-says 85 "cannot close an image that was in A:"
+says 85 "DOS will not close an image VFD is done with"
 rc 86 2
-says 86 "cannot close an image that was in A:"
+says 86 "DOS will not close an image VFD is done with"
 # DOS closes again: the next insertion closes both first, and goes on
 rc 87 0
 says 87 "A: is C:\\IMAGES\\F1440.IMG"
@@ -1250,16 +1281,48 @@ says 90 "ok"
 # and EJECT closes it
 rc 91 2
 says 91 "the old image could not be closed yet"
-says 92 "A: still holds an image DOS would not close"
+says 92 "VFD still holds an image DOS would not close"
 rc 93 0
 lacks 94 "still holds"
 says 95 "ok"
+# (F7) three handles at one insertion: the sharing probe's (FAULT 1024
+# lets it open), the refused image's and the old image's, none closing
+# (FAULT 128); all three kept, none lost: the next insertion closes them
+# and both images can be opened for writing
+rc 100 0
+rc 101 2
+says 101 "file sharing is not enforced"
+says 102 "A: is empty"
+says 102 "VFD still holds an image DOS would not close"
+rc 103 0
+lacks 104 "still holds"
+says 105 "ok"
+# (F8) a critical error at MOUNT's disk reset after the resident open
+# (FAULT 2048), and that handle's close failing (128): kept, never
+# lost.  Attaching B:: not attached, DOS's tables as they were; then
+# the next MOUNT closes it first.  Replacing A:'s image: A: keeps its
+# image; EJECT of B: closes the kept handle
+rc 108 2
+says 108 "disk error"
+lacks 109 "B:"
+says 109 "VFD still holds an image DOS would not close"
+check "a failed attach leaves DOS's drive tables as they were" cmp -s OUT/D3.TXT OUT/D2.TXT
+rc 115 0
+rc 106 2
+says 106 "disk error"
+says 107 "A: is C:\\IMAGES\\F720.IMG"
+says 107 "VFD still holds an image DOS would not close"
+rc 110 0
+lacks 111 "still holds"
+says 112 "ok"
+says 113 "ok"
 # a close failing at the safe point, then UNLOAD: nothing left open
 rc 96 0
 rc 97 0
 rc 75 0
 says 98 "ok"
 says 99 "ok"
+says 114 "ok"
 check "M4 swaps: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D1.TXT
 cd ..
 
