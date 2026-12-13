@@ -174,19 +174,36 @@ Left for later, by hand: MS-DOS 3.30 and 5.00 (their DPB, CDS and SFT
 layouts, which VFD handles by version, are untested), and nanite's BIOS
 (M8).
 
-### M4: swapping, geometry, cache and media change
+### M4: swapping, geometry, cache and media change (in CI now)
 
-- Repeated swaps (20+) across geometries, each followed by DIR and a
-  compare of a file's contents.
-- A swap with a file open on the old disk: the documented behavior
-  (and, if bit 11 and volume IDs are adopted, DOS's "insert volume"
-  prompt).
-- An image missing or replaced on the host between catalog and
-  insertion: the drive ends up empty, with the reason in STATUS.
-- An image modified on the host while mounted (size or first cluster
-  changed): refused at insertion, never stale.
-- A swap requested during a long read: it takes effect only after the
-  request.
+`tests/grdos.sh`, the `swap` and `swaphold` boots, with `VFD INSERT`
+(the chooser's path: the image recorded, put in at the next safe point):
+
+- **24 swaps** across all eight standard formats (160K, 180K, 320K,
+  360K, 720K, 1.2M, 1.44M, 2.88M), three rounds, each followed by DIR
+  (the volume label and file) and a COPY compared with the host's copy.
+- **A swap with a file open on the old disk** (HOLD): the documented
+  behavior, the swap goes ahead and DIR shows the new disk. Bit 11 and
+  volume IDs are not adopted (design.md, "Media change").
+- **A missing image** and **a damaged BPB**: refused, with the reason;
+  the drive is left empty and STATUS says why; an absolute read of it
+  fails.
+- **An image changed on the host between insertions** (overwritten by
+  another format): inserted with its new contents, never stale; then
+  deleted: refused.
+- **A swap asked for during a long read** (`tests/midswap.asm`: one
+  90-sector INT 25h read; at its first INT 13h call it asks VFD for
+  another disk through INT 2Fh): the read is all the old disk's
+  sectors; the new disk is in afterwards.
+- **DOS failing to close the old image** at the safe point (FAULT): the
+  new image is in; EJECT closes the old one (refusing once while DOS
+  still fails), and UNLOAD then restores DOS's tables exactly.
+- INSERT on a letter that is not a VFD drive is refused.
+
+What M4 does not test: an insertion while DOS is busy (it waits for the
+next safe point; INSERT then says so), and the spot check finding a
+mismatch (that would take dirty host buffers DOS did not flush, which
+the flush before it rules out on GR-DOS).
 
 ### M5: directory chooser
 

@@ -3,9 +3,10 @@
 Status: **accepted** at the end of M1 (PR #2, with D9 to D11,
 "Protecting the image for the life of the mount", "Host coherence" and
 "Direct BIOS access" added in its review), and **implemented through
-M3**: safe read-only access, with the image protected for the life of
-the mount, on up to two drives, A: and B: included, and an unload that
-leaves DOS as it was. Everything marked *verified* was shown on GR-DOS (MS-DOS
+M4**: safe read-only access, with the image protected for the life of
+the mount, on up to two drives, A: and B: included, an unload that
+leaves DOS as it was, and disk changes from inside a running program,
+made at a safe point (D5, D12). Everything marked *verified* was shown on GR-DOS (MS-DOS
 4.00) by `make test`, in QEMU with no floppy hardware unless stated,
 by `VFD.COM` or by the test helpers and VFDTRACE where stated; "on an
 8086" means the same disk booted in DOSBox-X with `cputype=8086`. The
@@ -18,13 +19,14 @@ rest is analysis, with the milestone that will verify it.
 | D1 | A **resident program installed from the command line** that contains its own **block device driver**, and wires that driver into DOS by building a DPB and editing the CDS and the DPB chain. It is not a CONFIG.SYS `DEVICE=` driver, an INT 13h emulation or a redirector. | Verified |
 | D2 | **Actual A:/B:** by replacing a *phantom* floppy drive (A:/B: on IO.SYS's driver with no such drive in the BIOS), automatically. A letter with no drive is added. A real floppy drive only with `--replace`, and not while a file is open on it; anything else never. Two drives at once. `UNLOAD` puts back exactly what was changed. | Verified (M3): phantom A: and B: together, phantom B: beside a real A:, real A: and B: with `--replace`, new D: and E:, F: past LASTDRIVE refused; UNLOAD byte-identical |
 | D3 | **Backing file read through the host drive's own block device driver**, using sector extents computed at the prompt. No INT 21h, INT 25h/26h or INT 13h from inside a DOS request. | Verified (read) |
-| D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (chooser) the directory entry and the FAT chain are re-checked through the host driver. | Verified at MOUNT; re-check is M4 |
-| D5 | **The chooser does no disk I/O.** It only records the image chosen. The switch happens at DOS's next media check, inside a DOS-serialized driver call, where using the host driver is known to be safe. | Analysis (M4 to M6) |
-| D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (1.44M, 360K, 720K) |
+| D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (INSERT, the chooser) the image is opened afresh and every MOUNT check is made again, through DOS and the host driver, with a spot check of each extent instead of the whole compare. | Verified (M4) |
+| D5 | **The chooser does no disk I/O.** It only records the image chosen (INT 2Fh AH=D6h AL=1, safe from an interrupt). The image goes in at the next safe point (D12); DOS sees "changed" at its next media check. No request is ever split across images. | Verified (M4, with INSERT and MIDSWAP); the chooser is M5 |
+| D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (M4: all eight standard formats, 160K to 2.88M, three times over) |
 | D7 | **Writes** (M7): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. A swap is refused while DOS has dirty buffers for the drive. | Analysis |
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Needs 3.10; tested on 4.00 only; verified on an 8086 |
 | D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused; there is no override. | Verified (M2, read-only): with VFD holding an image, delete, FCB delete, rename, truncate, open for writing, attribute changes and COPY's open are refused; without SHARE, MOUNT is refused |
 | D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
+| D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. | Verified (M4) |
 | D11 | **Writable mounts only on explicitly supported configurations** (S1 to S5 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after MOUNT's verify), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
 
 ## Context and constraints
@@ -187,7 +189,7 @@ VFD as a program; CHKDSK and DIR go through the DPB).
 the reverse of the order attached: its CDS entry and the chain link
 still point at VFD's DPB, NUMIO is what VFD left (replaying the
 attaches backwards), no file is open on it, and it is not the current
-drive; and INT 2Fh is still VFD's, and its memory block (the MCB
+drive; and INT 2Fh, 21h and 13h are still VFD's, and its memory block (the MCB
 before its PSP) is intact and its own. Any of these refuses with nothing
 changed. Then INT 21h AH=0Dh, which on MS-DOS 4.00 flushes **and
 invalidates every buffer** (`MISC.ASM` $DISK_RESET, `BUF.ASM`
@@ -202,7 +204,7 @@ UNLOAD can simply be run again. EJECT does the same. Then, latest attached
 first, with interrupts off: the chain link (and a replaced DPB's next
 pointer, for DPBs added later), the CDS entry and NUMIO are put back,
 and a replaced DPB's `dpb_first_access` set to FFh so that DOS checks
-its media again; INT 2Fh is put back and the memory freed. What can go
+its media again; INT 2Fh, 21h and 13h are put back and the memory freed. What can go
 wrong after DOS's drives are back can't be undone, so it is reported,
 with status 2, after "VFD unloaded": a critical error ignored while
 closing an image ("but a disk error was ignored closing an image"), and
@@ -408,8 +410,9 @@ holder's handle stayed open. So:
    `tests/fault.asm` faking each half: an installation check answered
    without SHARE, and an open refused with 5 without DOS, with SHARE
    loaded and without.)
-4. The extents are checked again at each insertion (D4, M4), as a
-   second line of defense.
+4. An insertion (M4) opens and holds the new image in the same way,
+   at the safe point (D12), and checks it again (D4) before the drive
+   uses it; the old image's handle is closed after.
 5. EJECT and UNLOAD close the handle (from the resident PSP).
 
 **What this cannot prevent**, documented as unsupported while an image
@@ -430,30 +433,56 @@ room (`/F:`).
 
 `VFD MOUNT A: C:\IMAGES\KQ4` (directory form) **pre-scans the directory
 at the prompt** with FindFirst/FindNext, which the issue accepts if
-documented. It keeps, per eligible image: the 8.3 name, size or format,
-first cluster, and the directory entry's location (sector and index).
-Extents are not kept for every image (see memory.md). A `VFD REFRESH`
+documented. It keeps, per eligible image, the 8.3 name and the size or
+format, for the list. Nothing else: an insertion opens and checks the
+image afresh (below), so no first cluster or directory location is
+kept to go stale, and no extents but those of the image in the drive. A `VFD REFRESH`
 (or a re-mount) rescans. Images added on the host afterwards do not
 appear until then.
 
-When an image is chosen (D5), at the next media check the driver, in
-DOS-serialized context:
+When an image is chosen (D5), it goes in as an **insertion** (M4,
+*verified*), which is how `VFD INSERT` works today:
 
-1. re-reads the image's directory entry through the host driver, and
-   checks that the name, size and first cluster are as cataloged;
-2. walks its FAT chain through the host driver, rebuilding the extents
-   (the same code as MOUNT);
-3. on any mismatch, leaves the drive **empty** (not ready) and records
-   the reason for the chooser or STATUS to show, rather than serving
-   stale extents.
+1. The chooser (an interrupt handler) or INSERT only records the image's
+   full name, with INT 2Fh AH=D6h AL=1: one pending insertion at a
+   time, the latest asked for winning; no I/O.
+2. At the **safe point** (D12), the entry of the next INT 21h call made
+   while DOS is idle, the resident copy takes the image in the drive
+   out (the drive is empty, "changed"), flushes DOS's buffers (AH=0Dh,
+   so the FAT and directory on disk are current), and opens the new
+   image from its PSP, denying write (D9). It saves and restores the
+   caller's PSP, extended error (AH=59h, AX=5D0Ah), INT 23h and INT 24h
+   (fail), and runs on VFD's stack.
+3. It checks the image as MOUNT does (the same code, `examine`, now in
+   the resident part): the SFT, local and not on a VFD drive, the size,
+   the BPB (D10), the host's sector size, the whole FAT chain, and the
+   FAT copies, which must agree in every FAT sector the chain was read
+   from. Instead of MOUNT's compare of every sector, the first sector
+   of each extent is read through DOS and through the extent, and must
+   agree: a swap must be quick.
+4. If all is well the drive holds the new image and says "changed" at
+   DOS's next media check, and the old image's handle is closed. If
+   not, the drive stays **empty**, with the reason for STATUS (and the
+   chooser) to show: "A: is empty: cannot open 'C:\IMAGES\GONE.IMG'".
 
-The remaining hazard is DOS holding a newer FAT or directory sector in
-a dirty buffer, if the host was written through DOS since the last
-flush. Cataloged images are not yet open, so D9 does not cover them;
-the insertion re-check is their protection, and the M4 tests try it.
-Once inserted, an image is opened and protected as at MOUNT. The open
-happens at the next safe point at the prompt level (InDOS = 0), not
-from inside the driver.
+Since the image is opened and examined at the moment it goes in,
+nothing about it is cataloged but its name: an image replaced on the
+host since it was chosen goes in as it is now, and one deleted is
+refused. Neither can be stale. *Verified*: 24 insertions across all
+eight formats, each followed by DIR and a compared COPY; a missing
+image and a damaged BPB, each leaving the drive empty with the reason;
+an image overwritten on the host between two insertions, read with its
+new contents; a change asked for during a 90-sector INT 25h read
+(`tests/midswap.asm`, from INT 13h), which returned the old disk's
+sectors, the new disk going in after it; and DOS failing to close the
+old image at the safe point (FAULT), which leaves the new one in and
+the old handle for EJECT, MOUNT or UNLOAD to close.
+
+Where the safe point comes in an installer's run: it waits for "insert
+disk 2" in INT 16h or INT 21h AH=08h; the chooser records the image;
+the installer's next DOS call (an open on A:, typically) is the safe
+point, and that same call then finds the new disk. INT 25h on the
+drive before any INT 21h call still reads the old disk.
 
 ## Media change
 
@@ -474,16 +503,24 @@ from inside the driver.
   test the program and VFD MOUNT had both called INT 21h AH=0Dh, which
   flushes, ignoring errors, and so drops the unwritable buffer.
 
-The protocol from M4 on:
+The protocol from M4 on (*verified*):
 
-- A swap takes effect only between requests, at a media check. A
-  multi-sector request is never split across images.
+- A swap takes effect only between requests: the image changes at a
+  safe point, where no request is in progress (D12), and DOS learns at
+  its next media check. A multi-sector request is never split across
+  images (the MIDSWAP test).
 - **Open handles**: DOS does not track them across a media change. A
   file left open on the old disk reads the new disk's clusters, as with
   a real floppy. Installers close their files before asking for the
-  next disk. VFD will not pretend otherwise. Option for M4: set device
-  attribute bit 11 and return the volume label from media check, so DOS
-  3+ can say "invalid disk change, insert volume X" for open files.
+  next disk. VFD will not pretend otherwise, and does not refuse the
+  change (*verified*: with a file held open on A:, INSERT goes ahead and
+  DIR shows the new disk). Device attribute bit 11 (open/close and
+  volume IDs, for DOS's "invalid disk change, insert volume X") is
+  **not adopted**: it would make DOS stop the swap an installer is
+  waiting for when the installer, or a TSR, has left a file open, and
+  read-only media gain nothing from it. M7 revisits this for writable
+  drives, where a write through an old handle would land on the new
+  image.
 - **Failed insertion** (missing, replaced or invalid image) leaves the
   drive empty, never half-switched.
 - **Read errors** from the host driver are passed up with the host's

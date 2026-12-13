@@ -23,7 +23,7 @@
 #
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
-#   bios13, rdsecs, fault, dosdump, bufs) and the tool vfdtrace, as .com files (default:
+#   bios13, rdsecs, fault, dosdump, bufs, midswap) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -50,7 +50,7 @@ for t in "$QEMU" python3 curl mformat mcopy mdir mdel mmd mlabel mshowfat mkfs.f
     command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 2; }
 done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
-         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" \
+         "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" \
          "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
@@ -449,7 +449,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs vfdtrace; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdtrace; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -1053,6 +1053,165 @@ says 12 "VFD unloaded"
 says 12 "but DOS did not free its memory"
 says 13 "VFD is not installed"
 check "UNLOAD, memory not freed: DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D4.TXT
+cd ..
+
+# ------------------------------------------------------------------
+# Changing disks (M4).  INSERT goes the way M5's chooser will: the image
+# is only recorded, then goes in at the next safe point (the entry of
+# an INT 21h call with DOS idle), checked as MOUNT checks it, and DOS
+# sees a changed disk at its next media check.  Every standard format
+# in turn, three times over, each with DIR and a COPY compared; refused
+# images, which leave the drive empty with the reason in STATUS; a file
+# open on the old disk; an image changed on the host between insertions;
+# a change asked for in the middle of a read (MIDSWAP); and a close DOS
+# fails at the safe point (FAULT).
+cp before.img swap.base.img
+fmts="160 180 320 360 720 1200 1440 2880"
+for f in $fmts; do
+    head -c $((f * 7 + 1234)) /dev/urandom > s$f.dat
+    mformat -C -f $f -v F$f -i f$f.img :: &&
+    mcopy -i f$f.img s$f.dat ::SWAP.DAT &&
+    mcopy -o -i "swap.base.img@@$HD_OFFSET" f$f.img ::IMAGES/F$f.IMG || exit 2
+done
+mcopy -o -i "swap.base.img@@$HD_OFFSET" disk1.img ::IMAGES/X.IMG &&
+mcopy -o -i "swap.base.img@@$HD_OFFSET" bpbbase.img ::IMAGES/BPB.IMG &&
+mcopy -o -i "swap.base.img@@$HD_OFFSET" b_SPC3.img ::IMAGES/BADBPB.IMG || exit 2
+mkdir -p swap
+{
+    printf '%s\n' 'fault 0 >nul' 'dosdump c:\out\d0.txt' \
+        'vfd mount a: c:\images\disk1.img >c:\o1.txt' 'call rc 1'
+    n=10
+    for r in 1 2 3; do
+        for f in $fmts; do
+            printf '%s\n' "vfd insert a: c:\\images\\f$f.img >c:\\o$n.txt" \
+                "call rc $n" "dir a: >c:\\o$((n + 1)).txt" \
+                "copy a:\\swap.dat c:\\out\\s$f-$r.dat >nul"
+            n=$((n + 2))
+        done
+    done
+    cat <<'EOS'
+vfd insert a: c:\images\gone.img >c:\o2.txt
+call rc 2
+vfd >c:\o3.txt
+rdsecs a: 1 c:\out\gone.bin >c:\o4.txt
+vfd insert a: c:\images\badbpb.img >c:\o5.txt
+call rc 5
+vfd >c:\o6.txt
+vfd insert a: c:\images\disk2.img >c:\o7.txt
+call rc 7
+dir a: >c:\o8.txt
+vfd insert b: c:\images\disk2.img >c:\o9.txt
+call rc 9
+vfd insert a: c:\images\x.img >c:\o60.txt
+call rc 60
+vfd insert a: c:\images\f720.img >c:\o61.txt
+call rc 61
+copy c:\images\f360.img c:\images\x.img >nul
+vfd insert a: c:\images\x.img >c:\o64.txt
+call rc 64
+copy a:\swap.dat c:\out\x360.dat >nul
+vfd insert a: c:\images\f720.img >c:\o76.txt
+call rc 76
+del c:\images\x.img
+vfd insert a: c:\images\x.img >c:\o65.txt
+call rc 65
+vfd >c:\o66.txt
+vfd insert a: c:\images\disk1.img >c:\o67.txt
+call rc 67
+midswap a: 90 c:\images\f1440.img c:\out\mid.bin >c:\o68.txt
+call rc 68
+vfd >c:\o69.txt
+dir a: >c:\o70.txt
+fault 16 >nul
+vfd insert a: c:\images\disk1.img >c:\o71.txt
+call rc 71
+vfd >c:\o72.txt
+fault 16 >nul
+vfd eject a: >c:\o73.txt
+call rc 73
+vfd eject a: >c:\o74.txt
+call rc 74
+vfd unload >c:\o75.txt
+call rc 75
+dosdump c:\out\d1.txt
+EOS
+} > swap/steps.txt
+BASE=swap.base.img bootc swap
+rm -f swap.base.img
+cd swap || exit 2
+rc 1 0
+n=10
+for r in 1 2 3; do
+    for f in $fmts; do
+        rc $n 0
+        says $n "A: is C:\\IMAGES\\F$f.IMG, $((f * 2)) sectors in "
+        says $((n + 1)) "Volume in drive A is F$f"
+        says $((n + 1)) "SWAP     DAT"
+        check "swap $r, F$f: COPY of the new disk's file" cmp -s OUT/S$f-$r.DAT ../s$f.dat
+        n=$((n + 2))
+    done
+done
+# a missing image: refused, the drive left empty, the reason in STATUS
+rc 2 2
+says 2 "cannot open 'C:\\IMAGES\\GONE.IMG'"
+says 3 "A: is empty: cannot open 'C:\\IMAGES\\GONE.IMG'"
+says 4 "error"
+rc 5 2
+says 5 "BPB is damaged or does not match its size 'C:\\IMAGES\\BADBPB.IMG'"
+says 6 "A: is empty: its boot sector's BPB is damaged"
+rc 7 0
+says 8 "ONLY2    DAT"
+rc 9 2
+says 9 "not a VFD drive"
+rc 60 0
+rc 61 0
+# an image changed on the host between insertions is taken as it is now
+rc 64 0
+says 64 "A: is C:\\IMAGES\\X.IMG, 720 sectors"
+check "an image changed on the host: its new contents" cmp -s OUT/X360.DAT ../s360.dat
+rc 76 0
+rc 65 2
+says 65 "cannot open 'C:\\IMAGES\\X.IMG'"
+says 66 "A: is empty: cannot open"
+# asked for in the middle of a read: that read is all from the old disk
+rc 67 0
+rc 68 0
+says 68 "asked 0"
+says 68 "read 90"
+check "a change asked for during a read: the read is all the old disk" \
+    sh -c "head -c $((90 * 512)) ../disk1.img | cmp -s - OUT/MID.BIN"
+says 69 "A: is c:\\images\\f1440.img"  # as MIDSWAP gave it
+says 70 "Volume in drive A is F1440"
+# DOS fails to close the old image at the safe point: the new one is in,
+# and EJECT closes the old one (after failing once itself)
+rc 71 0
+says 72 "A: is C:\\IMAGES\\DISK1.IMG"
+rc 73 2
+says 73 "cannot close an image that was in A:"
+rc 74 0
+says 74 "A: ejected"
+rc 75 0
+check "M4 swaps: UNLOAD puts DOS's drive tables back" cmp -s OUT/D0.TXT OUT/D1.TXT
+cd ..
+
+# A file open on the old disk does not stop a change: as with a real
+# floppy, DOS then reads the new disk (design.md, "Media change").
+mkdir -p swaphold
+cat > swaphold/steps.txt <<'EOS'
+vfd mount a: c:\images\disk1.img >c:\o1.txt
+call rc 1
+hold W a:\one.dat >c:\o2.txt
+vfd insert a: c:\images\disk2.img >c:\o3.txt
+call rc 3
+dir a: >c:\o4.txt
+EOS
+bootc swaphold
+cd swaphold || exit 2
+rc 1 0
+says 2 "held"
+rc 3 0
+says 3 "A: is C:\\IMAGES\\DISK2.IMG"
+says 4 "ONLY2    DAT"
 cd ..
 
 # ------------------------------------------------------------------
