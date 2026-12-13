@@ -1,4 +1,4 @@
-; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M5: read-only)
+; vfd.asm - VFD.COM, vfd16's virtual floppy drive (M6: read-only)
 ;
 ; A resident, read-only virtual floppy drive for real-mode DOS, backed by
 ; a raw floppy image file on a local FAT12/FAT16 hard disk (see
@@ -53,13 +53,18 @@
 ;     keyboard call (INT 16h); Enter asks for the image chosen, as
 ;     INSERT does.  It does no disk I/O, and puts the screen back.
 ;
+;   * The hotkey (M6): VFD HOTKEY makes it another (Ctrl, Alt, Shift and
+;     a key).  The chooser keeps the keys typed ahead for the program,
+;     and puts the keyboard's toggles back.
+;
 ; Writes are refused with "write protect".  Needs DOS 3.10 or later (the
 ; CDS) and SHARE; tested on GR-DOS (MS-DOS 4.00).
 ;
 ; Build: nasm -f bin -DVERSION='"0.01"' -o vfd.com vfd.asm
 ;
 ; Usage: VFD MOUNT d: image|directory [--replace] | VFD INSERT d: image |
-;        VFD REFRESH | VFD EJECT d: | VFD STATUS | VFD UNLOAD | VFD --help
+;        VFD REFRESH | VFD HOTKEY [combination] | VFD EJECT d: |
+;        VFD STATUS | VFD UNLOAD | VFD --help
 ;
 ; Every message goes to standard output, so that the tests can check it.
 ; Exit status: 0 done, 1 bad usage, 2 the operation failed.
@@ -74,6 +79,7 @@
 MAXEXT  equ 64                  ; most extents an image may have
 NSLOT   equ 2                   ; drives VFD serves
 MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
+KBMAX   equ 32                  ; keys typed ahead the chooser keeps
 MAXCAT  equ 64                  ; most images the chooser lists
 CATDIRSZ equ 68                 ; the directory's full name, and its 0
 CROWS   equ 15                  ; the chooser's list lines
@@ -223,8 +229,11 @@ slots:    times NSLOT * S_size db 0
 
 ; the chooser (M5): the catalog MOUNT of a directory made, at the prompt
 ; (design.md, "Directory catalog"), and the popup's state
-hotscan:  db 58h                ; the hotkey with Ctrl+Alt: F12 (58h), or
-                                ; F10 (44h) with no enhanced keyboard
+hotscan:  db 58h                ; the hotkey's key (scan code): F12 (58h),
+                                ; or F10 (44h) with no enhanced keyboard,
+                                ; until VFD HOTKEY changes it
+hotmods:  db 0Ch                ; and its modifiers, exactly: Ctrl 04h,
+                                ; Alt 08h, Shift (either) 01h
 kbmode:   db 0                  ; where the hotkey is taken: 1 at INT 15h
                                 ; AH=4Fh (the BIOS says it calls it: AT
                                 ; and later), 2 at INT 9 (an IBM PC or
@@ -239,6 +248,9 @@ catn:     db 0                  ; images listed
 catmore:  dw 0                  ; and found past MAXCAT, not listed
 catdir:   times CATDIRSZ db 0   ; the directory's full name
 catalog:  times MAXCAT * 12 db 0  ; each: FCB-style name (11), format
+ktog:     db 0                  ; the chooser: the toggles it found,
+kbn:      dw 0                  ; and the keys typed ahead (kb_take)
+kbsave:   times KBMAX dw 0
 csel:     db 0                  ; the line selected
 bpi:      db 0                  ; build_path's entry
 ctop:     db 0                  ; the first line shown
@@ -451,8 +463,8 @@ int9:   pushf
 .chain: popf
         jmp far [cs:old9]
 
-; ishot: is scan code AL the hotkey, with Ctrl and Alt down and a
-; catalog to choose from?  ZF if so: the key is taken, and the chooser
+; ishot: is scan code AL the hotkey, with exactly its modifiers down
+; (Ctrl, Alt, either Shift) and a catalog to choose from?  ZF if so: the key is taken, and the chooser
 ; asked for (popreq), unless it is the key held down repeating.  Its
 ; release goes on to the BIOS, which ignores it.
 ishot:  push ax
@@ -467,10 +479,14 @@ ishot:  push ax
         push ds
         xor ax, ax
         mov ds, ax
-        mov al, [417h]                  ; the shift flags: Ctrl and Alt
-        pop ds
+        mov al, [417h]                  ; the shift flags: Ctrl, Alt and
+        pop ds                          ; Shift (either: 01h)
+        mov ah, al
         and al, 0Ch
-        cmp al, 0Ch
+        test ah, 03h
+        jz .ns
+        or al, 01h
+.ns:    cmp al, [cs:hotmods]
         jne .not
         cmp word [cs:catslot], 0
         je .not
@@ -688,6 +704,7 @@ chooser:
         mov cx, 2000h
         int 10h
         call area_save
+        call kb_take
         call find_current
         mov al, [ccur]
         cmp al, [catn]
@@ -762,7 +779,8 @@ chooser:
         mov bh, [vpage]                 ; the chooser stays
         int 10h
         jmp .loop
-.done:  call area_restore
+.done:  call kb_give
+        call area_restore
         mov ah, 1
         mov cx, [curshape]
         int 10h
@@ -770,6 +788,102 @@ chooser:
         mov bh, [vpage]
         mov dx, [curpos]
         int 10h
+        ret
+
+; kb_take: the program's keyboard state, kept from the chooser: the
+; lock and Insert toggles (BDA 417h, bits 4 to 7), and the keys typed
+; ahead in the BIOS's buffer, which is emptied, so that the chooser
+; reads only keys typed at it
+kb_take:
+        push ds
+        mov ax, 40h
+        mov ds, ax
+        mov al, [17h]
+        and al, 0F0h
+        mov [cs:ktog], al
+        call kbbounds
+        cli
+        mov si, [1Ah]
+        xor cx, cx
+        call kbcopy
+        mov [1Ah], si                   ; head = tail: empty
+        mov [cs:kbn], cx
+        sti
+        pop ds
+        ret
+
+; kb_give: the keys typed ahead back in the buffer, before any left
+; there (typed after the chooser's last key), as many as it holds, and
+; the toggles as they were.  (The BIOS brings the lights into line.)
+kb_give:
+        push ds
+        mov ax, 40h
+        mov ds, ax
+        call kbbounds
+        cli
+        mov si, [1Ah]
+        mov cx, [cs:kbn]
+        call kbcopy
+        mov ax, dx                      ; the most it holds
+        sub ax, bx
+        shr ax, 1
+        dec ax
+        cmp cx, ax
+        jbe .c
+        mov cx, ax
+.c:     mov [1Ah], bx
+        mov di, bx
+        xor si, si
+.w:     jcxz .t
+        mov ax, [cs:kbsave + si]
+        mov [di], ax
+        add si, 2
+        add di, 2
+        dec cx
+        jmp .w
+.t:     mov [1Ch], di
+        mov al, [17h]
+        and al, 0Fh
+        or al, [cs:ktog]
+        mov [17h], al
+        sti
+        pop ds
+        ret
+
+; kbbounds: the BIOS's keyboard buffer, BX to DX (offsets in 40h: BDA
+; 480h and 482h, or 1Eh to 3Eh where a BIOS does not keep them)
+kbbounds:
+        mov bx, [80h]
+        mov dx, [82h]
+        test bx, bx
+        jz .def
+        cmp dx, bx
+        ja .r
+.def:   mov bx, 1Eh
+        mov dx, 3Eh
+.r:     ret
+
+; kbcopy: the keys from SI (in 40h) to the buffer's tail, to kbsave from
+; entry CX on (KBMAX at most); CX = the count, SI = the tail
+kbcopy: push bp
+        mov bp, 64                      ; a guard: a buffer gone wrong
+.l:     cmp si, [1Ch]
+        je .e
+        cmp cx, KBMAX
+        jae .n
+        mov ax, [si]
+        mov di, cx
+        shl di, 1
+        mov [cs:kbsave + di], ax
+        inc cx
+.n:     add si, 2
+        cmp si, dx
+        jb .g
+        mov si, bx
+.g:     dec bp
+        jnz .l
+        mov si, [1Ch]
+.e:     pop bp
         ret
 
 ; scroll: ctop such that csel is shown
@@ -2341,6 +2455,9 @@ main:
         mov di, s_refresh
         call streq
         je cmd_refresh
+        mov di, s_hotkey
+        call streq
+        je cmd_hotkey
         mov dx, m_badcmd
         jmp usage_error
 
@@ -3120,11 +3237,163 @@ cat_line:
 .hot:   mov si, m_hotnone
         cmp byte [es:kbmode], 0
         je .k
-        mov si, m_hotf12
-        cmp byte [es:hotscan], 58h
-        je .k
-        mov si, m_hotf10
+        mov si, m_comma2
+        call puts
+        call putcombo
+        mov si, m_nl
 .k:     jmp puts
+
+; putcombo: the hotkey of resident copy ES, as "Ctrl+Alt+F12"
+putcombo:
+        mov bl, [es:hotmods]
+        mov si, m_ctrl
+        test bl, 04h
+        jz .a
+        call puts
+.a:     mov si, m_alt
+        test bl, 08h
+        jz .s
+        call puts
+.s:     mov si, m_shift
+        test bl, 01h
+        jz .k
+        call puts
+.k:     mov al, [es:hotscan]
+        mov si, keytab
+.l:     cmp byte [si], 0
+        je .r
+        cmp al, [si]
+        je .p
+        add si, 5
+        jmp .l
+.p:     inc si
+        jmp puts
+.r:     ret
+
+; ----------------------------------------------------------------------
+; VFD HOTKEY [combination]: say the hotkey, or make it another, such as
+; Ctrl+Shift+F5 or Alt+V: Ctrl, Alt or Shift, at least Ctrl or Alt, and
+; one of F1 to F12, A to Z, 0 to 9, joined by +.  The modifiers must be
+; down exactly so.
+
+cmd_hotkey:
+        call find_resident
+        jnc .inst
+        mov dx, m_notinst1
+        jmp fail
+.inst:  mov [rseg], es
+        cmp word [argc], 1
+        je .show
+        cmp word [argc], 2
+        je .set
+        mov si, [argv]
+        mov dx, m_operands
+        jmp usage_error
+.set:   mov si, [argv + 2]
+        call parse_combo
+        jnc .ok
+        mov si, [argv + 2]
+        jmp usage_error
+.ok:    mov es, [rseg]
+        cli
+        mov [es:hotscan], al
+        mov [es:hotmods], ah
+        mov byte [es:hotdown], 0
+        mov byte [es:popreq], 0
+        sti
+        cmp al, 57h                     ; F11, F12 on a keyboard that
+        jb .show                        ; may have neither
+        xor ax, ax
+        mov es, ax
+        test byte [es:496h], 10h
+        jnz .show
+        mov si, m_prefix
+        call puts
+        mov si, m_nof12
+        call puts
+.show:  mov es, [rseg]
+        mov si, m_hotis
+        call puts
+        call putcombo
+        mov si, m_nl
+        call puts
+        cmp byte [es:kbmode], 0
+        jne .done
+        mov si, m_prefix
+        call puts
+        mov si, m_hotnone + 2
+        call puts
+.done:  mov al, 0
+        jmp exit
+
+; parse_combo: SI = a combination, upper case: CF clear and AL = the
+; key's scan code, AH = the modifiers; else CF and DX = why
+parse_combo:
+        xor bx, bx                      ; BL key, BH modifiers
+.tok:   mov di, nbuf                    ; a word, to + or the end
+        xor cx, cx
+.c:     lodsb
+        cmp al, '+'
+        je .w
+        test al, al
+        jz .w
+        cmp cx, 5
+        jae .bad
+        mov [di], al
+        inc di
+        inc cx
+        jmp .c
+.w:     mov byte [di], 0
+        mov dl, al                      ; '+' or 0
+        jcxz .bad
+        push si
+        mov si, nbuf
+        mov ah, 04h
+        mov di, s_ctrlw
+        call streq
+        je .mod
+        mov ah, 08h
+        mov di, s_altw
+        call streq
+        je .mod
+        mov ah, 01h
+        mov di, s_shiftw
+        call streq
+        je .mod
+        mov di, keytab                  ; a key
+.k:     cmp byte [di], 0
+        je .badp
+        push di
+        inc di
+        call streq
+        pop di
+        je .key
+        add di, 5
+        jmp .k
+.key:   test bl, bl
+        jnz .badp                       ; two keys
+        mov bl, [di]
+        jmp .next
+.mod:   test bh, ah
+        jnz .badp                       ; twice
+        or bh, ah
+.next:  pop si
+        test dl, dl
+        jnz .tok
+        test bl, bl
+        jz .bad                         ; no key
+        test bh, 0Ch
+        jz .nomod
+        mov ax, bx
+        clc
+        ret
+.badp:  pop si
+.bad:   mov dx, m_hkbad
+        stc
+        ret
+.nomod: mov dx, m_hkmod
+        stc
+        ret
 
 ; find_slot: the slot of resident copy ES serving drive AL: CF clear
 ; and BX = it, or CF
@@ -4316,6 +4585,7 @@ s_statusw: db 'STATUS', 0
 s_unload:  db 'UNLOAD', 0
 s_insert:  db 'INSERT', 0
 s_refresh: db 'REFRESH', 0
+s_hotkey:  db 'HOTKEY', 0
 s_replace: db '--REPLACE', 0
 
 m_usage:
@@ -4323,6 +4593,7 @@ m_usage:
         db '       VFD INSERT d: image', 13, 10
         db '       VFD EJECT d:', 13, 10
         db '       VFD REFRESH', 13, 10
+        db '       VFD HOTKEY [combination]', 13, 10
         db '       VFD STATUS', 13, 10
         db '       VFD UNLOAD', 13, 10
         db 'Put a raw floppy image file in virtual drive d:, read-only;', 13, 10
@@ -4334,7 +4605,10 @@ m_usage:
         db 'all (160K to 2.88M, by name) for the chooser, which Ctrl+Alt+F12', 13, 10
         db '(Ctrl+Alt+F10 without F12) opens in any text-mode program:', 13, 10
         db 'arrows, PgUp, PgDn, Home, End; Enter changes the disk, Esc', 13, 10
-        db 'does not.  REFRESH lists the directory again.', 13, 10
+        db 'does not.  REFRESH lists the directory again.  HOTKEY says', 13, 10
+        db 'the hotkey, or makes it another: Ctrl, Alt, Shift (Ctrl or', 13, 10
+        db 'Alt at least) and one of F1-F12, A-Z, 0-9, joined by +, such', 13, 10
+        db 'as Ctrl+Shift+F5.', 13, 10
         db 13, 10
         db '      --replace  let d: be a real floppy drive, until UNLOAD', 13, 10
         db '  -h, --help     display this help and exit', 13, 10
@@ -4345,8 +4619,32 @@ m_images:  db ' images', 0
 m_image:   db ' image', 0
 m_more1:   db ' (', 0
 m_more2:   db ' more not listed)', 0
-m_hotf12:  db ', Ctrl+Alt+F12', 13, 10, 0
-m_hotf10:  db ', Ctrl+Alt+F10', 13, 10, 0
+m_comma2:  db ', ', 0
+m_ctrl:    db 'Ctrl+', 0
+m_alt:     db 'Alt+', 0
+m_shift:   db 'Shift+', 0
+m_hotis:   db 'hotkey ', 0
+m_nof12:   db 'warning: the BIOS reports no enhanced keyboard, the only kind with F11 and F12', 13, 10, 0
+m_hkbad:   db 'not a hotkey (Ctrl, Alt, Shift and one of F1-F12, A-Z, 0-9, joined by +):', 0
+m_hkmod:   db 'a hotkey needs Ctrl or Alt, or it would take ordinary typing:', 0
+s_ctrlw:   db 'CTRL', 0
+s_altw:    db 'ALT', 0
+s_shiftw:  db 'SHIFT', 0
+; the keys a hotkey may use: scan code, name (4 bytes, 0-padded)
+keytab: db 3Bh, 'F1',0,0, 3Ch, 'F2',0,0, 3Dh, 'F3',0,0, 3Eh, 'F4',0,0
+        db 3Fh, 'F5',0,0, 40h, 'F6',0,0, 41h, 'F7',0,0, 42h, 'F8',0,0
+        db 43h, 'F9',0,0, 44h, 'F10',0, 57h, 'F11',0, 58h, 'F12',0
+        db 1Eh, 'A',0,0,0, 30h, 'B',0,0,0, 2Eh, 'C',0,0,0, 20h, 'D',0,0,0
+        db 12h, 'E',0,0,0, 21h, 'F',0,0,0, 22h, 'G',0,0,0, 23h, 'H',0,0,0
+        db 17h, 'I',0,0,0, 24h, 'J',0,0,0, 25h, 'K',0,0,0, 26h, 'L',0,0,0
+        db 32h, 'M',0,0,0, 31h, 'N',0,0,0, 18h, 'O',0,0,0, 19h, 'P',0,0,0
+        db 10h, 'Q',0,0,0, 13h, 'R',0,0,0, 1Fh, 'S',0,0,0, 14h, 'T',0,0,0
+        db 16h, 'U',0,0,0, 2Fh, 'V',0,0,0, 11h, 'W',0,0,0, 2Dh, 'X',0,0,0
+        db 15h, 'Y',0,0,0, 2Ch, 'Z',0,0,0
+        db 0Bh, '0',0,0,0, 02h, '1',0,0,0, 03h, '2',0,0,0, 04h, '3',0,0,0
+        db 05h, '4',0,0,0, 06h, '5',0,0,0, 07h, '6',0,0,0, 08h, '7',0,0,0
+        db 09h, '8',0,0,0, 0Ah, '9',0,0,0
+        db 0
 m_hotnone: db ', no hotkey (the keyboard BIOS offers no safe way to take it)', 13, 10, 0
 m_cantlist: db 'cannot list the directory', 0
 m_doserr: db "' (DOS error ", 0

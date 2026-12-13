@@ -12,7 +12,10 @@
 ;                     and put the cursor at row 5, column 7, with a
 ;                     shape of its own; wait for a key; then say "key
 ;                     XX" (its scan code), and whether the screen,
-;                     the cursor's position and shape are as they were
+;                     the cursor's position and shape (on the active
+;                     page), the video state (mode, columns, page size
+;                     and start, page, rows) and the keyboard's toggles
+;                     are as they were
 ;   FG INST marker    an installer: say what A:\DISK.ID holds, wait as
 ;                     WAIT does, then say what A:\DISK.ID holds now
 ;   FG NARROW marker  as WAIT, with the BIOS data area saying the
@@ -25,6 +28,10 @@
 ;                     each hex addr made value (a byte if value has two
 ;                     digits or fewer, else a word) while it waits;
 ;                     with M7, in video mode 7 (B000h) instead of 3
+;                     M1: mode 1 (40 columns); P1: page 1 active;
+;                     R50: 50 rows (mode 3, the 8x8 font)
+;   FG AHEAD marker   the marker; 3 seconds without reading the
+;                     keyboard; then read three keys: "keys XX XX XX"
 ;   FG KEYS marker    read 8 keys, 4 with INT 16h AH=10h and 4 with
 ;                     AH=00h, with known registers and flags (CF PF AF
 ;                     ZF SF OF): for each, "10h: AX flags F, registers
@@ -67,6 +74,8 @@
         je keys
         cmp ax, 'BD'
         je bda
+        cmp ax, 'AH'
+        je ahead
         mov bx, 044Ah                   ; NARROW: 39 columns
         mov cx, 39
         cmp ax, 'NA'
@@ -130,12 +139,33 @@ bda:    mov si, [rest]
         cmp al, 0
         je .go
         and al, 0DFh
-        cmp al, 'M'                     ; M7
-        jne .ent
+        cmp al, 'M'                     ; M7, M1
+        jne .pg
         lodsb
+        mov byte [vreset], 1
+        cmp al, '1'
+        je .m1
         mov ax, 0007h
         int 10h
         mov word [vseg], 0B000h
+        jmp .tok
+.m1:    mov ax, 0001h
+        int 10h
+        jmp .tok
+.pg:    cmp al, 'P'                     ; P1: page 1 active
+        jne .r50
+        lodsb
+        mov ax, 0501h
+        int 10h
+        mov byte [vreset], 1
+        jmp .tok
+.r50:   cmp al, 'R'                     ; R50: 50 rows (the 8x8 font)
+        jne .ent
+        lodsw
+        mov ax, 1112h
+        xor bl, bl
+        int 10h
+        mov byte [vreset], 1
         jmp .tok
 .ent:   dec si
         call hexw                       ; addr
@@ -156,9 +186,9 @@ bda:    mov si, [rest]
 .go:    mov word [prewait], eset
         mov word [postwait], eput
         call waitkey
-        cmp word [vseg], 0B000h
-        jne .ok
-        mov ax, 0003h
+        cmp byte [vreset], 0
+        je .ok
+        mov ax, 0003h                   ; back to mode 3, page 0
         int 10h
 .ok:    jmp ok
 
@@ -217,6 +247,34 @@ eput:   xor ax, ax                      ; last first
         mov [es:si], ax
         jmp .l
 .r:     ret
+
+; ---- AHEAD ------------------------------------------------------------
+; keys typed ahead: the marker; 3 seconds without reading the keyboard
+; (keys typed meanwhile wait in the BIOS's buffer); then read three
+; keys (AH=10h): "keys XX XX XX", their scan codes
+ahead:  call marker
+        xor ax, ax
+        mov es, ax
+        mov bx, [es:46Ch]
+.spin:  mov ax, [es:46Ch]
+        sub ax, bx
+        cmp ax, 55
+        jb .spin
+        mov dx, s_keys
+        call putsn
+        mov cx, 3
+.k:     push cx
+        mov ah, 10h
+        int 16h
+        mov al, ah
+        call puthex2
+        mov dl, ' '
+        mov ah, 2
+        int 21h
+        pop cx
+        loop .k
+        call nl
+        jmp ok
 
 ; ---- KEYS -------------------------------------------------------------
 KFLAGS  equ 0AD7h                       ; CF PF AF ZF SF IF OF
@@ -322,26 +380,34 @@ waitkey:
         mov cx, 16384
         rep movsw
         pop ds
-        mov ah, 2                       ; the cursor
-        xor bh, bh
+        xor ax, ax                      ; the cursor, on the active page
+        mov es, ax
+        mov al, [es:462h]
+        mov [apage], al
+        mov ah, 2
+        mov bh, [apage]
         mov dx, 0507h
         int 10h
         mov ah, 1
         mov cx, 0407h
         int 10h
         mov ah, 3
-        xor bh, bh
+        mov bh, [apage]
         int 10h
         mov [cpos], dx
         mov [cshape], cx
         call [prewait]
+        mov di, snap1
+        call snap
         call marker
         mov ah, 10h                     ; the key (the enhanced read: it
         int 16h                         ; would show a hotkey let through)
         mov [key], ah
+        mov di, snap2
+        call snap
         call [postwait]
         mov ah, 3                       ; what is there now
-        xor bh, bh
+        mov bh, [apage]
         int 10h
         mov [cpos2], dx
         mov [cshape2], cx
@@ -372,7 +438,43 @@ waitkey:
         cmp ax, [cshape2]
         je .h
         mov dx, s_hchg
-.h:     jmp puts
+.h:     call puts
+        push cs
+        pop es
+        mov si, snap1                   ; video state: mode, columns,
+        mov di, snap2                   ; page size and start, page, rows
+        mov cx, 9
+        repe cmpsb
+        mov dx, s_vskept
+        je .v
+        mov dx, s_vschg
+.v:     call puts
+        mov al, [snap1 + 9]
+        cmp al, [snap2 + 9]
+        mov dx, s_tkept
+        je .t
+        mov dx, s_tchg
+.t:     jmp puts
+
+; snap: the BIOS's video state (449h to 44Fh, 462h, 484h) and the
+; keyboard's toggles (417h, bits 4 to 7), to DI (10 bytes)
+snap:   push ds
+        xor ax, ax
+        mov ds, ax
+        push cs
+        pop es
+        mov si, 449h
+        mov cx, 7
+        rep movsb
+        mov al, [462h]
+        stosb
+        mov al, [484h]
+        stosb
+        mov al, [417h]
+        and al, 0F0h
+        stosb
+        pop ds
+        ret
 
 ; ---- INST -------------------------------------------------------------
 inst:   call readid
@@ -529,6 +631,15 @@ puthex2:
 
 cmd:    dw 0
 mark:   dw 0
+apage:  db 0
+vreset: db 0
+snap1:  times 10 db 0
+snap2:  times 10 db 0
+s_vskept: db 'video state kept$'
+s_vschg: db 'video state changed$'
+s_tkept: db 'toggles kept$'
+s_tchg: db 'toggles changed$'
+s_keys: db 'keys $'
 rest:   dw 0
 vseg:   dw 0B800h
 nent:   dw 0
@@ -557,7 +668,7 @@ cpos:   dw 0
 cshape: dw 0
 cpos2:  dw 0
 cshape2: dw 0
-s_usage: db 'fg: WAIT, INST, GRAPH, KEYS, BDA, NARROW, SHORT, OFFSET or PAGE and a marker', 13, 10, '$'
+s_usage: db 'fg: WAIT, INST, GRAPH, KEYS, BDA, AHEAD, NARROW, SHORT, OFFSET or PAGE and a marker', 13, 10, '$'
 s_nl:   db 13, 10, '$'
 s_key:  db 'key $'
 s_skept: db 'screen kept$'

@@ -1577,6 +1577,7 @@ vfd mount a: c:\cat2 >c:\o45.txt
 call rc 45
 fg keys k2 >c:\o46.txt
 fg wait w9 >c:\o47.txt
+vfd hotkey >c:\o49.txt
 vfd unload >c:\o48.txt
 call rc 48
 kbspy c0
@@ -1887,8 +1888,177 @@ rc 21 0
 rc 45 0
 says 45 "no hotkey"
 says 47 "key 8C"
+says 49 "hotkey Ctrl+Alt+F12"
+says 49 "vfd: no hotkey (the keyboard BIOS offers no safe way to take it)"
 says 47 "screen kept"
 rc 48 0
+cd ..
+
+# ------------------------------------------------------------------
+# The hotkey and the program's state (M6).  VFD HOTKEY says the hotkey
+# and makes it another (combinations refused: no Ctrl or Alt, an unknown
+# key, two keys, a modifier twice, no key); the old hotkey then reaches
+# the program; the new one opens the chooser, only with exactly its
+# modifiers down; a letter works.  Keys typed ahead before the hotkey
+# reach the program after the chooser, not the chooser; the lock and
+# Insert toggles pressed in the chooser are put back.  The chooser on
+# page 1, in 40 columns and in 50 rows: the screen, cursor and video
+# state kept.
+cp before.img hotkey.base.img
+hb="hotkey.base.img@@$HD_OFFSET"
+mmd -i "$hb" ::HK || exit 2
+for n in H1 H2 H3; do
+    mformat -C -f 160 -v $n -i hk.img :: && mcopy -i "$hb" hk.img ::HK/$n.IMG || exit 2
+done
+mkdir -p hotkey
+cat > hotkey/steps.txt <<'EOS'
+vfd hotkey >c:\o1.txt
+call rc 1
+vfd mount a: c:\hk >c:\o2.txt
+call rc 2
+vfd hotkey >c:\o3.txt
+call rc 3
+vfd hotkey f5 >c:\o4.txt
+call rc 4
+vfd hotkey ctrl+alt+del >c:\o5.txt
+call rc 5
+vfd hotkey ctrl+alt+f5+f6 >c:\o6.txt
+call rc 6
+vfd hotkey ctrl+ctrl+f5 >c:\o7.txt
+call rc 7
+vfd hotkey ctrl+ >c:\o8.txt
+call rc 8
+vfd hotkey ctrl+shift+f5 >c:\o9.txt
+call rc 9
+vfd >c:\o10.txt
+fg wait w1 >c:\o11.txt
+fg wait w2 >c:\o12.txt
+fg wait w3 >c:\o13.txt
+vfd >c:\o14.txt
+vfd hotkey alt+v >c:\o15.txt
+call rc 15
+fg wait w4 >c:\o16.txt
+vfd hotkey ctrl+alt+f12 >nul
+fg ahead a1 >c:\o17.txt
+vfd >c:\o18.txt
+fg wait w5 >c:\o19.txt
+fg bda p1 p1 >c:\o20.txt
+fg bda m1 m1 >c:\o21.txt
+fg bda r1 r50 >c:\o22.txt
+vfd unload >c:\o23.txt
+call rc 23
+EOS
+cat > hotkey/keys.txt <<'EOS'
+# w1: the old hotkey goes to the program
+wait w1
+key ctrl-alt-f12
+# w2: the new one with a modifier more: to the program too
+wait w2
+key ctrl-alt-shift-f5
+# w3: the new one: Down, Enter
+wait w3
+key ctrl-shift-f5
+until VFD A:
+screen s3
+key down ret
+key x
+# w4: Alt+V
+wait w4
+key alt-v
+until VFD A:
+key esc
+gone VFD A:
+key x
+# a1: a and Enter typed ahead, then the hotkey; Down, Esc in the chooser
+wait a1
+key a ret
+key ctrl-alt-f12
+until VFD A:
+key down esc
+gone VFD A:
+key x
+# w5: Caps Lock and Insert pressed in the chooser
+wait w5
+key ctrl-alt-f12
+until VFD A:
+key caps_lock insert
+sleep 1
+key esc
+gone VFD A:
+key x
+# p1: page 1 active
+wait p1
+at b9000
+key ctrl-alt-f12
+until VFD A:
+screen s5
+key esc
+gone VFD A:
+at b8000
+key x
+# m1: 40 columns
+wait m1
+key ctrl-alt-f12
+until VFD A:
+screen s6
+key esc
+gone VFD A:
+key x
+# r1: 50 rows
+wait r1
+key ctrl-alt-f12
+until VFD A:
+screen s7
+key esc
+gone VFD A:
+key x
+EOS
+BASE=hotkey.base.img KEYS=$work/hotkey/keys.txt bootc hotkey
+rm -f hotkey.base.img
+cd hotkey || exit 2
+rc 1 2
+says 1 "VFD is not installed"
+rc 2 0
+says 2 "A: chooses from 'C:\\HK': 3 images, Ctrl+Alt+F12"
+rc 3 0
+says 3 "hotkey Ctrl+Alt+F12"
+rc 4 1
+says 4 "a hotkey needs Ctrl or Alt, or it would take ordinary typing: 'F5'"
+for k in 5 6 7 8; do
+    rc $k 1
+    says $k "not a hotkey (Ctrl, Alt, Shift and one of F1-F12, A-Z, 0-9, joined by +):"
+done
+rc 9 0
+says 9 "hotkey Ctrl+Shift+F5"
+says 10 "A: chooses from 'C:\\HK': 3 images, Ctrl+Shift+F5"
+says 11 "key 8C"
+says 11 "screen kept"
+says 12 "screen kept"
+check "hotkey: the new one opens the chooser" grep -q '^S|.*\* H1       IMG    160K' s3
+says 13 "key 2D"
+says 13 "screen kept"
+says 14 "A: is C:\\HK\\H2.IMG"
+rc 15 0
+says 15 "hotkey Alt+V"
+says 16 "key 2D"
+says 16 "screen kept"
+says 17 "keys 1E 1C 2D"
+says 18 "A: is C:\\HK\\H2.IMG"
+says 19 "key 2D"
+says 19 "screen kept"
+says 19 "toggles kept"
+check "chooser: on page 1" grep -q 'VFD A:' s5
+check "chooser: in 40 columns" grep -q 'VFD A:' s6
+check "chooser: in 50 rows" grep -q 'VFD A:' s7
+for k in 20 21 22; do
+    says $k "key 2D"
+    says $k "screen kept"
+    says $k "cursor kept"
+    says $k "cursor shape kept"
+    says $k "video state kept"
+    says $k "toggles kept"
+done
+rc 23 0
 cd ..
 
 # ------------------------------------------------------------------

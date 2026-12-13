@@ -18,7 +18,7 @@ cannot be meaningfully tested on it.
 | MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | By hand, "as feasible" |
 | Host unit tests | C (or a NASM-on-Linux harness) for pure logic | Edge cases that are slow to boot | Not needed so far: the logic stayed in assembly, and the boots are fast (the whole suite takes about two minutes). The request-to-extent mapping is tested in DOS instead, by reading every sector through INT 25h in runs that start and end everywhere |
 | **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8 |
-| XT / V20, physical | 83-key keyboard | Hotkey fallback, speed | M6/M8 |
+| XT / V20, physical | 83-key keyboard | Hotkey fallback, speed | M8 |
 
 Every QEMU test boots, runs one batch file of steps, then powers off
 through QEMU's `isa-debug-exit` port. A hang fails with a timeout
@@ -327,18 +327,39 @@ a key arriving between VFD's check and its halt (the window is closed
 by construction, not shown); a program that never calls INT 16h. M6
 and M8.
 
-### M6: hotkey and screen restoration
+### M6: hotkey and screen restoration (in CI now)
 
-- The screen, attributes, cursor position and shape, active page and
-  keyboard flags are the same before and after the chooser. Compare
-  QEMU `screendump`s, and video memory read by a helper.
-- Held keys; the hotkey pressed during disk I/O, inside DOS, and inside
-  the chooser.
-- Unrelated keys reach the foreground program unchanged.
-- Graphics mode: set mode 4/6/0Dh/12h/13h, press the hotkey, and check
-  that video memory and the mode are unchanged and the program is
-  unaffected.
-- Configured hotkeys, and the 83-key fallback (F10).
+`tests/grdos.sh`, the `hotkey` boot (and M5's `choose` boot, which
+already covers held keys, unrelated keys, graphics mode 4 and a
+request held off while VFD is busy):
+
+- **VFD HOTKEY**: before VFD is installed, refused; says the default;
+  refuses (status 1) `F5` (no Ctrl or Alt), `Ctrl+Alt+Del`,
+  `Ctrl+Alt+F5+F6`, `Ctrl+Ctrl+F5` and `Ctrl+`; sets `Ctrl+Shift+F5`,
+  which STATUS then names. With no hotkey possible (M5's boot), says so.
+- **The new hotkey**: Ctrl+Alt+F12 reaches the program (key 8Ch);
+  Ctrl+Alt+Shift+F5, a modifier more, too; Ctrl+Shift+F5 opens the
+  chooser, which changes the disk; `Alt+V`, a letter, opens it.
+- **Keys typed ahead** (FG AHEAD: 3 seconds without reading the
+  keyboard): `a` and Enter, then the hotkey; Down and Esc in the
+  chooser; the program then reads a, Enter and x, and the disk is
+  unchanged.
+- **Toggles**: Caps Lock and Insert pressed in the chooser: BDA 417h's
+  toggles as before.
+- **The program's display**: the chooser with page 1 active (read at
+  B9000h), in 40 columns (mode 1), in 50 rows (the 8x8 font): all 32K
+  of video memory, the cursor and its shape on the active page, the
+  video state (mode, columns, page size and start, page, rows) and the
+  toggles as before. FG checks the video state and toggles at every
+  wait.
+
+Each was checked against a mutant: the typed-ahead keys not taken out,
+not put back, the toggles not put back, the modifiers matched as a
+subset.
+
+Not tested here: the 83-key fallback (F10) and F11/F12's warning,
+which need a BIOS that reports no enhanced keyboard (M8, on an XT);
+modes 0, 2; 43 rows (EGA).
 
 ### M7: read-write
 
