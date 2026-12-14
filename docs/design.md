@@ -662,8 +662,9 @@ Implemented in M7, and *verified* in `make test` (the `rw`, `rwconf`,
      it**, as they do not stop a floppy's change; VFD says they were
      open: the insertion in STATUS and INSERT ("A: changed its disk
      with files open for writing on it", until the next insertion; INT
-     2Fh AL=3, AH bit 4), MOUNT and EJECT on their output (status 0).
-     UNLOAD still refuses with any file open. M7 refused the change
+     2Fh AL=3, AH bit 4), MOUNT and EJECT on their output (status 0),
+     only once the image has come out: a change refused (item 2) says
+     nothing of them. UNLOAD still refuses with any file open. M7 refused the change
      instead; M8 found that Silpheed's installer depends on it, as
      installers may: `INSTALL.EXE` keeps `RESOURCE.CFG` open for
      writing, written and its entry already stamped, while its batch
@@ -694,7 +695,11 @@ Implemented in M7, and *verified* in `make test` (the `rw`, `rwconf`,
      program could: it renames its file's entry in DOS's buffer of
      W1's directory and marks it dirty, without writing it. The change
      then goes ahead, the renamed entry is in the old image (only that
-     write puts it there), and the new image has nothing of it.
+     write puts it there), and the new image has nothing of it. The
+     refusal, *verified* with RUNDIRTY (a file open to write, a buffer
+     of the drive's dirty) while DRVSTUB makes VFD's writes fail: an
+     insertion, MOUNT and EJECT are refused, the image stays, and
+     neither they, STATUS nor the query say the disk changed.
   This needs no knowledge of DOS's buffer list (only the test reads it),
   so it holds for any DOS that has
   AH=0Dh and the SFT. Device attribute bit 11 (open/close) is still not

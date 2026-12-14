@@ -546,7 +546,10 @@ In CI, added in M8 (`tests/grdos.sh`):
   to W2 and back to W1 with its file open goes on, VFD's query saying
   files were open; the close with W1 back in gives the file its size;
   HOLD X holding a file open to write: INSERT, MOUNT and EJECT go on
-  and say so.
+  and say so. With VFD's writes failing (DRVSTUB), each run by
+  RUNDIRTY (a file open to write on A:, a buffer of A:'s dirty in DOS):
+  INSERT, MOUNT and EJECT are refused, W2 stays in A:, and nothing
+  (they, STATUS, the query through ASK) says the disk changed.
 
 On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where
 there is one): SHARE, the phantom A: (Q1), DIR, COPY and FC, the

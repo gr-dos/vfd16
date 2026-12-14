@@ -24,7 +24,7 @@
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
 #   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
-#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks) and the tool vfdtrace, as .com files (default:
+#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty) and the tool vfdtrace, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -48,7 +48,7 @@ done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
-         "$bld/pwrite.com" "$bld/stacks.com" "$bld/vfdtrace.com"; do
+         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/vfdtrace.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -309,7 +309,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
 for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace \
-         dirty wrsecs wfail drvstub wbcache pwrite stacks; do
+         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -2394,7 +2394,12 @@ cd ..
 # buffers; a read-only drive's insertion keeps that buffer (BUFS sees
 # it), a --rw drive's drops it after its checks.  Files open for
 # writing (HOLD X): an insertion, MOUNT and EJECT go on, as a floppy's
-# change would, and say so.
+# change would, and say so.  Then, with VFD's writes failing (DRVSTUB
+# over C:), each in RUNDIRTY, with a file open to write on A: and a
+# buffer of A:'s dirty in DOS: an insertion, MOUNT and EJECT are
+# refused (DOS's buffers cannot be written to W2), W2 stays in A:, and
+# neither they, STATUS nor the query (ASK) say the disk changed with
+# files open.
 rd=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET IMAGES/FRAG.IMG read 50) || exit 2
 nwrange=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET RW/NW.IMG range) || exit 2
 set -- $rd
@@ -2478,6 +2483,20 @@ vfd mount a: c:\rw\w2.img --rw >c:\o49.txt
 call rc 49
 vfd eject a: >c:\o50.txt
 call rc 50
+vfd mount a: c:\rw\w2.img --rw >c:\o51.txt
+call rc 51
+echo one>a:\dirty1.txt
+echo two>a:\dirty2.txt
+echo three>a:\dirty3.txt
+drvstub on c: >c:\o53.txt
+rundirty a:\dirty1.txt vfd insert a: c:\rw\nw.img >c:\o54.txt
+ask a: >c:\o55.txt
+vfd >c:\o56.txt
+rundirty a:\dirty2.txt vfd mount a: c:\rw\nw.img >c:\o57.txt
+rundirty a:\dirty3.txt vfd eject a: >c:\o58.txt
+vfd >c:\o59.txt
+ask a: >c:\o60.txt
+drvstub off c: >c:\o61.txt
 EOS
 sed -i "s/@V1@/$2/; s/@S1@/$1/; s/@V2@/$5/; s/@S2@/$3/; s/@NWRANGE@/$nwrange/; s/@W1RANGE@/$w1range/" rwconf/steps.txt
 BASE=rw.base.img bootc rwconf
@@ -2550,6 +2569,23 @@ says 49 "A: is C:\\RW\\W2.IMG"
 rc 50 0
 says 50 "vfd: A: changed its disk with files open for writing on it"
 says 50 "A: ejected"
+rc 51 0
+says 53 "stub on"
+for k in 54 57 58; do
+    says $k "dirty 0"
+    lacks $k "dirty 00"
+done
+says 54 "vfd: DOS's buffers could not be written to the disk in the drive"
+says 55 "reason 15 pending 0 image 1 files 0"
+says 56 "A: is C:\\RW\\W2.IMG"
+says 56 "A: kept its disk: DOS's buffers could not be written to the disk in the drive"
+says 57 "vfd: a disk error was ignored; nothing was changed"
+says 58 "vfd: a disk error was ignored; nothing was changed"
+says 59 "A: is C:\\RW\\W2.IMG"
+says 60 "image 1 files 0"
+for k in 54 56 57 58 59; do
+    lacks $k "changed its disk"
+done
 dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "rwconf: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 cd ..

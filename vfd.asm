@@ -232,6 +232,7 @@ iocmd:    db 4                  ; img_io's: INPUT (4), OUTPUT (8), OUTPUT
 sfsize:   dw 0                  ; an SFT entry's size (DOS 3, 4: check_dos)
 tdpb:     dd 0                  ; files_open's DPB
 fowr:     db 0                  ; files_open: 1, only those open to write
+owr:      db 0                  ; insert: files open on the drive to write
 savess:   dw 0
 savesp:   dw 0
 rd_sec:   dw 0
@@ -1523,16 +1524,18 @@ insert:
         mov dx, cs                      ; not stop a floppy's change (an
         mov byte [fowr], 1              ; installer may hold one open while
         call files_open                 ; it asks for the next disk); STATUS
-        mov byte [fowr], 0              ; says they were open
-        jnc .noopen
-        mov byte [bp + S.openwr], 1
-.noopen:
-        mov byte [rcrit], 0
+        mov byte [fowr], 0              ; says they were open, once the
+        mov byte [owr], 0               ; image is out (not if it stays)
+        jnc .flush
+        mov byte [owr], 1
+.flush: mov byte [rcrit], 0
         mov ah, 0Dh
         int 21h
         mov al, E_FLUSH
         cmp byte [rcrit], 0
         jne .kept
+        mov al, [owr]
+        mov [bp + S.openwr], al
         cmp byte [bp + S.wrote], 0      ; written: its date and time now;
         je .out                         ; if DOS will not set them, the
         mov bx, [bp + S.imghandle]      ; change goes on (the image is
@@ -3565,9 +3568,8 @@ cmd_mount:
         ; a drive VFD serves: change the image in it
 .same:  mov [rslot], bx
         call wfiles                     ; --rw: files open on the old image
-        jnc .nowf                       ; to write: said, not refused (a
-        call wfiles_line                ; floppy's change is not)
-.nowf:  mov es, [rseg]
+        rcl byte [stg + S.openwr], 1    ; to write: not refused (a floppy's
+        mov es, [rseg]                  ; change is not); said once done
         call release_leaks              ; handles kept from before first:
         jnc .noleak                     ; none may pile up
         mov dx, m_oldopen
@@ -3603,6 +3605,7 @@ cmd_mount:
         cli
         rep movsb
         sti
+        call wfiles_done                ; the change is made
         call keep_res                   ; closed only now: no gap
         jnc .oldclosed
         mov dx, m_closeold
@@ -4629,9 +4632,8 @@ cmd_eject:
         mov [rslot], bx
         call guard
         call wfiles                     ; --rw: files open on it to write:
-        jnc .flush                      ; said, not refused
-        call wfiles_line
-.flush: mov ah, 0Dh
+        rcl byte [stg + S.openwr], 1    ; not refused; said once it is out
+        mov ah, 0Dh
         int 21h
         cmp byte [criterr], 0           ; DOS's buffers may not be written:
         je .eject                       ; the image stays in the drive
@@ -4670,6 +4672,9 @@ cmd_eject:
         mov dx, m_noclose
         jmp fail_drive
 .closed:
+        mov al, [stg + S.openwr]        ; out: files were open, if so
+        mov [es:di + S.openwr], al
+        call wfiles_done
         mov al, [drive]
         call putdrive
         mov si, m_ejected
@@ -4726,9 +4731,12 @@ keep_res:
         stc
 .r:     ret
 
-; wfiles_line: "vfd: A: changed its disk with files open for writing on
-; it" ([drive]); registers but BX, SI kept
-wfiles_line:
+; wfiles_done: "vfd: A: changed its disk with files open for writing on
+; it" ([drive]), once the change is made, if wfiles found them
+; ([stg + S.openwr]).  Registers but SI kept.
+wfiles_done:
+        test byte [stg + S.openwr], 1
+        jz .r
         push ax
         mov si, m_prefix
         call puts
@@ -4737,7 +4745,7 @@ wfiles_line:
         mov si, m_wfopen
         call puts
         pop ax
-        ret
+.r:     ret
 
 ; wfiles: CF if the resident copy's (rseg) slot rslot is a --rw drive
 ; with an image, and a file is open on it to write: as with a floppy,
