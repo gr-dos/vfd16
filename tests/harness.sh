@@ -111,7 +111,7 @@ bytes() {
     printf '%s' "$r"
 }
 
-# mkdisk IMAGE CYLINDERS FAT-BITS LABEL: a hard disk image of CYLINDERS
+# mkdisk IMAGE CYLINDERS FAT-BITS LABEL [TYPE]: a hard disk image of CYLINDERS
 # cylinders (16 heads, 63 sectors a track), with one active primary
 # partition filling it, FAT12 (type 01h) or FAT16 (type 06h), of 4
 # sectors a cluster (as gr-dos/fdimg16's tests make it)
@@ -122,6 +122,7 @@ mkdisk() {
     last=$(($2 - 1))
     ptype=6
     [ "$3" = 12 ] && ptype=1
+    [ -n "${5:-}" ] && ptype=$5
     truncate -s $((total * 512)) "$1"
     entry="\\200\\001\\001\\000$(bytes 1 $ptype)$(bytes 1 $((HD_HEADS - 1)))"
     entry="$entry$(bytes 1 $((HD_SECTORS | (last / 256) * 64)))$(bytes 1 $((last % 256)))"
@@ -138,8 +139,9 @@ mkdisk() {
     printf 'MSDOS5.0' | dd of="$1" bs=1 seek=$((HD_OFFSET + 3)) conv=notrunc 2>/dev/null
 }
 
-# mkhdd IMAGE: C:, 32 MB, FAT16 (sector numbers fit in 16 bits)
-mkhdd() { mkdisk "$1" $HD_CYLINDERS 16 VFDTEST; }
+# mkhdd IMAGE [TYPE]: C:, 32 MB, FAT16 (sector numbers fit in 16 bits);
+# its partition type 06h, or TYPE (04h for DOS 3, which knows no 06h)
+mkhdd() { mkdisk "$1" $HD_CYLINDERS 16 VFDTEST "${2:-}"; }
 
 crlf() { sed 's/$/\r/'; }
 

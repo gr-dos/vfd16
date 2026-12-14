@@ -1111,7 +1111,7 @@ milestone that settles it:
 
 | Risk | Milestone |
 |---|---|
-| The DOS 3.3/5.0 layouts (DPB, CDS, SFT, list of lists) are untested; VFD picks them by version. | M8: run the GR-DOS test steps on those DOSes outside CI, as licensed copies allow |
+| ~~The DOS 3.3/5.0 layouts (DPB, CDS, SFT, list of lists) are untested; VFD picks them by version.~~ Verified read-only on MS-DOS 3.30 and 5.00 (`tests/otherdos.sh`, outside CI: MOUNT on A: and B:, DIR and COPY, an insertion, the chooser at a PAUSE, EJECT, STATUS, `--rw` refused by S1, UNLOAD leaving DOS's drive tables as they were; MS-DOS 5.00's MEM shows VFD's 14,000 bytes). `--rw` stays 4.00-only: M7's tests read DOS 4's buffer tables, and porting them is what adding 5.00 to S1 would take. | M8, closed for read-only |
 | ~~How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps.~~ Not needed: the swap happens where DOS may be called, which writes them (AH=0Dh; "Writable media"). | M7, closed |
 | Lifetime protection depends on SHARE (6,304 bytes on GR-DOS): is it present on nanite's DOS? Without it, MOUNT is refused (D9). | M8, on nanite |
 | ~~Host coherence for writes: each row of the table under "Host coherence" not yet verified.~~ Verified for the supported configuration (D11, S1 to S6) on GR-DOS; other DOS versions and real caches are refused or untested (M8). | M7, closed |
