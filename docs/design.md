@@ -24,12 +24,12 @@ rest is analysis, with the milestone that will verify it.
 | D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (INSERT, the chooser) the image is opened afresh and every MOUNT check is made again, through DOS and the host driver, with a spot check of each extent instead of the whole compare. | Verified (M4) |
 | D5 | **The chooser does no disk I/O.** It only records the image chosen (INT 2Fh AH=D6h AL=1, safe from an interrupt). The image goes in at the next safe point (D12); DOS sees "changed" at its next media check. No request is ever split across images. | Verified (M4, with INSERT and MIDSWAP; M5, with the chooser, typed at through QEMU's keyboard) |
 | D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (M4: all eight standard formats, 160K to 2.88M, three times over) |
-| D7 | **Writes** (M7): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. A swap is refused while DOS has dirty buffers for the drive. | Analysis |
+| D7 | **Writes** (M7, `--rw`): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. Before a writable drive's image comes out, DOS's buffers are written to it (INT 21h AH=0Dh, where DOS may be called) and no file may be open on it to write; else it stays in. A written image's date and time are set when it comes out. | Verified (M7): DOS file writes and INT 26h, persistence across swap, EJECT, MOUNT and reboot, a change refused with a file open to write and done with DOS's buffers dirty, host write failures |
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Needs 3.10; tested on 4.00 only; verified on an 8086 |
 | D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused; there is no override. | Verified (M2, read-only): with VFD holding an image, delete, FCB delete, rename, truncate, open for writing, attribute changes and COPY's open are refused; without SHARE, MOUNT is refused |
 | D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
 | D12 | **The safe point is the entry of an INT 21h call made while DOS is idle**: InDOS and the critical error flag 0, VFD's driver and INT 13h not busy, no VFD command running, no insertion already going in. There the resident copy may call DOS, as a TSR at the prompt: it opens and holds the image (D9) and checks it. Nothing is done from a keyboard interrupt or inside a disk request. The caller's flags, registers, PSP, extended error and INT 23h/24h are kept. | Verified (M4): each condition, made to hold with an insertion pending, defers it with no file opened or sector read, and it goes in exactly once when none holds; the caller's state is kept around a good insertion and a refused one (VFDX). Assumed, not shown: that these conditions are *enough* on every DOS (that no other DOS-internal state, such as a network redirector or a DOS 5+ UMB link, makes the entry of an idle INT 21h call unsafe), and the safety of AH=0Bh, 30h and the others GR-DOS's programs make there; a busy DOS that never makes an idle INT 21h call never gets the image. M5 found no need for an INT 28h safe point: a program waiting for a disk makes a DOS call as soon as it goes on (to read it), and at the prompt the image goes in at the first DOS call of the next command |
-| D11 | **Writable mounts only on explicitly supported configurations** (S1 to S5 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after MOUNT's verify), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; tests in M7 |
+| D11 | **Writable mounts only on explicitly supported configurations** (S1 to S6 under "Host coherence": a tested DOS version, the host served by IO.SYS's own driver with nothing at or above it but DOS, D9's deny-all handle with SHARE enforced, the host buffers invalidated after the image's checks, the image's clusters its own), each with a justified guarantee and an M7 test; refused everywhere else. Nothing writes to the user's image to test coherence, and no coherence test authorizes a mount. Host integrity is a release blocker for `--rw`. | Analysis and source; verified in M7 on GR-DOS (S1 to S6 below) |
 
 ## Context and constraints
 
@@ -183,9 +183,10 @@ VFD as a program; CHKDSK and DIR go through the DPB).
   QEMU floppy drives: refused without the option, taken with it, and
   after UNLOAD the drive reads its own disk again.
 - **Anything else DOS uses is refused**, `--replace` or not: hard disks,
-  SUBST, JOIN (CDS flags), network. IO.SYS's driver is the first DPB's
-  when VFD is installed, kept in the resident part, since VFD's own DPB
-  may be first later.
+  SUBST, JOIN (CDS flags), network. For these rules IO.SYS's driver is
+  the first DPB's when VFD is installed, kept in the resident part,
+  since VFD's own DPB may be first later. (`--rw`'s S2 finds it in the
+  device chain instead, which no DPB can change: "Host coherence".)
 
 **UNLOAD** (M3) checks everything it can before it changes anything. It checks first, for each drive in
 the reverse of the order attached: its CDS entry and the chain link
@@ -245,8 +246,44 @@ for the drive that would not.)
 **Why it is safe.** DOS calls block drivers one at a time and never
 re-entrantly. VFD's driver is entered only from DOS (strategy and
 interrupt), and while VFD is serving a request DOS is not inside the
-host driver. VFD switches to its own 512-byte stack before calling it.
+host driver. VFD switches to its own stack before calling it (below).
 The keyboard path never calls it (D5).
+
+**VFD's stacks** (M7 review). VFD runs on three stacks of its own,
+each used by one thing only, so none depends on what DOS or a hook
+keeps on another: the **driver's** (768 bytes: IO.SYS's driver, INT 13h
+and whatever hooks it, and hardware interrupts run on it), the **safe
+point's** (512: every INT 21h hook above VFD, DOS's saved registers
+and a critical error's INT 24h run on it during the safe point's DOS
+calls) and the **chooser's** (512, D5). The rules:
+
+- The driver is **not reentrant**: a request that arrives while it
+  serves one (from an interrupt handler's DOS call, INT 25h or 26h, or
+  a driver call of its own) is refused, "not ready", on its caller's
+  stack, and the one in progress goes on undisturbed (it keeps its own
+  copy of the request's address, which the second strategy call
+  overwrites). *Verified* with VFDX NEST: a read of B: made from INT 13h
+  inside VFD's request gets 8102h, and the first read's sector is right.
+- The safe point never runs while the driver is busy (D12). The driver
+  **may run inside the safe point**: on a `--rw` drive the safe point's
+  AH=0Dh writes DOS's dirty buffers for it through VFD's own driver. It
+  starts on its own stack, so nothing the safe point, DOS or INT 24h
+  keeps on the safe point's is in its way.
+- Each stack is filled with A5h when VFD loads, and INT 2Fh AH=D6h
+  AL=4 says how many bytes of each are still as filled, from the
+  bottom. The tests (STACKS) require 128 at least after the heaviest
+  paths: DIRTY's dirty buffer written from inside the safe point,
+  WFAIL's critical errors and failed host writes, INT 26h across
+  extents, the chooser. Measured on GR-DOS: the driver used 108 of its
+  768 bytes, the safe point 122 of 512.
+
+M7 first used one stack for both, with the driver nested under the safe
+point's frame, below where VFD's INT 21h hook recorded the safe point's
+stack ending and a fixed 128 bytes further (DOS keeps the caller's
+registers there during the call, and runs INT 24h there). That worked,
+but depended on DOS's internals and on what other hooks keep, and two
+earlier placements had corrupted the safe point's state; the review of
+M7 replaced it with these separate stacks.
 
 ### Locating the image (extents)
 
@@ -289,7 +326,8 @@ At `VFD MOUNT`, running at the prompt where DOS calls are safe:
    that had to be ignored (below).
 6. Keep the image open for the life of the mount (D9, below). From M7,
    for writable mounts, flush and invalidate DOS's buffers (INT 21h
-   AH=0Dh) after the verify (D11, S5).
+   AH=0Dh) after the verify (D11, S5); an insertion does the same after
+   its checks.
 
 The host driver is looked up in the host drive's DPB at every request,
 not kept from MOUNT, so a driver installed later (a cache that hooks
@@ -391,8 +429,19 @@ holder's handle stayed open. So:
    in MOUNT's reads). One handle per drive, from the
    resident PSP's 20-entry table, and one SFT entry each (`FILES=`).
    40 MOUNTs in a row leak nothing.
-2. Mode: read-only mounts **deny write**. Writable mounts (M7) will open
-   read/write and **deny all** (3D12h; see "Writable media").
+2. Mode: read-only mounts **deny write**. Writable mounts (M7) open
+   read/write and **deny all** (3D12h; see "Writable media"); DOS
+   refuses that open for a file with the read-only attribute
+   (*verified*: "cannot open the image to write"). A deny-all image can't be
+   opened a second time in the resident PSP, as step 1 does, so on a
+   resident VFD MOUNT **hands its handle over**, as DOS does for a child
+   at EXEC: a free entry of the resident PSP's file table gets the same
+   SFT entry, its count of handles goes up by one, and its owner
+   (`sf_PID`) becomes the resident PSP, so that neither DOS nor SHARE
+   closes it when MOUNT exits (both close the SFT entries the exiting
+   process owns: MS-DOS 4's `DOS_ABORT` and SHARE's `MFTcloseP`). MOUNT
+   then closes its own handle as usual. The image is never without a
+   deny-all handle; this uses DOS 4's SFT, which S1 requires.
 3. **SHARE is required, and checked two ways.** SHARE must answer its
    installation check (INT 2Fh AX=1000h, AL=FFh). Then, with its handle
    open, MOUNT opens the image again **denying all** (3D10h, a
@@ -467,7 +516,10 @@ When an image is chosen (D5), it goes in as an **insertion** (M4,
    so the FAT and directory on disk are current), and opens the new
    image from its PSP, denying write (D9). It saves and restores the
    caller's PSP, extended error (AH=59h, AX=5D0Ah), INT 23h and INT 24h
-   (fail), and runs on VFD's stack.
+   (fail), and runs on its own stack. On a `--rw` drive, the AH=0Dh
+   before the image comes out writes DOS's dirty buffers for it through
+   VFD's own driver, which runs on the driver's own stack ("VFD's
+   stacks", above). *Verified* with DIRTY's dirty buffer.
 3. It checks the image as MOUNT does (the same code, `examine`, now in
    the resident part): the SFT, local and not on a VFD drive, the size,
    the BPB (D10), the host's sector size, the whole FAT chain, and the
@@ -567,9 +619,10 @@ The protocol from M4 on (*verified*):
   volume IDs, for DOS's "invalid disk change, insert volume X") is
   **not adopted**: it would make DOS stop the swap an installer is
   waiting for when the installer, or a TSR, has left a file open, and
-  read-only media gain nothing from it. M7 revisits this for writable
-  drives, where a write through an old handle would land on the new
-  image.
+  read-only media gain nothing from it. For writable drives, where a
+  write through an old handle would land on the new image, M7 refuses
+  the change while a file is open on the drive to write ("Writable
+  media"), which needs no bit 11.
 - **Failed insertion** (missing, replaced or invalid image) leaves the
   drive empty, never half-switched.
 - **Read errors** from the host driver are passed up with the host's
@@ -578,33 +631,103 @@ The protocol from M4 on (*verified*):
 
 ## Writable media (M7)
 
-Not enabled in M1. The design to verify in M7:
+Implemented in M7, and *verified* in `make test` (the `rw`, `rwconf`,
+`rwcache` and `rwboot` boots) except where marked:
 
-- `--rw` mounts only. Refuse if the image file is read-only. Otherwise
-  the drive reports write protect (*verified*).
-- **Writes**: WRITE (8) and WRITE+VERIFY (9) map image sectors to the
-  validated extents and call the host driver's WRITE. Synchronous: the
-  request completes when the host driver returns. Never allocate or
-  extend, and never write outside the extents. Bounds are checked per
-  request, as for reads.
-- **Host coherence**: below. A writable mount is offered only where
-  every condition in it holds.
-- **The virtual drive's dirty buffers** at swap time: the chooser
-  **refuses** (or defers with a message) to switch a writable drive
-  while DOS has dirty buffers for it, since switching would raise
-  invalid disk change or put the old disk's data on the new one. M7 must
-  decide how to detect this without calling DOS (inspecting DOS's buffer
-  list is version-specific). The fallback is to require the program to
-  be at a prompt or idle (InDOS = 0), then flush at the next safe point.
-- **Durability**: a write is on the host when the host driver returns
-  (modulo the host's own caches). No power-loss atomicity is claimed. A
+- **`--rw` mounts only.** `VFD MOUNT d: image|directory --rw` makes the
+  drive writable, for every image put in it (MOUNT, INSERT, the
+  chooser). Without `--rw` writes get "write protect" (*verified*). The
+  image is opened read/write denying all (3D12h): one with the
+  read-only attribute, or open elsewhere, is refused ("cannot open the
+  image to write"; an insertion leaves the drive empty, as any refused
+  image does). STATUS and MOUNT say `read-write`; so does the chooser's
+  bottom line.
+- **Writes**: WRITE (8) and WRITE with verify (9) map image sectors to
+  the validated extents and call the host driver with the same command
+  (D3: through the DPB's driver, looked up at every request, as reads
+  are). Synchronous: the request completes when the host driver
+  returns. Never allocate or extend, never write outside the extents:
+  the bounds are checked per request, as for reads. DOS's file writes
+  (create, copy, delete, rename, directories) and INT 26h, also across
+  a fragmented image's extents, land exactly where an mtools reference
+  says (*verified*: the image's files compared with the reference's,
+  `fsck.fat` clean, its length and clusters on the host unchanged).
+- **Host coherence**: below. Every write first checks S2 again.
+- **Disk changes on a writable drive** (the old question "dirty
+  buffers at swap time", decided). Before a `--rw` drive's image comes
+  out (an insertion at the safe point, MOUNT of another image, EJECT,
+  UNLOAD), with the image still in the drive:
+  1. **No file may be open on it to write** (an SFT entry for the
+     drive's DPB, open for writing, read/write, or through an FCB). A
+     handle left open would write its next clusters onto the next disk.
+     Else the change is refused and the image stays: an insertion with
+     the reason in STATUS ("A: kept its disk: files are open for
+     writing on the drive"), MOUNT and EJECT with status 2. UNLOAD
+     already refuses with any file open. Files open only to read are
+     allowed, as on a read-only drive (they read the new disk, as with
+     a real floppy). *Verified* with DIRTY: a change asked for with a
+     file open to write is refused, the old image stays.
+  2. **DOS's buffers are written to it** (INT 21h AH=0Dh, at the safe
+     point or the command, where DOS may be called: D12): DOS holds
+     dirty buffers for the drive only for the image in it, so they go
+     there, never to the next one. If DOS reports a critical error
+     while writing them, the change is refused and the image stays
+     (E_FLUSH). *Verified* with DIRTY: MS-DOS 4 writes its buffers at
+     a close and a rename, so DIRTY leaves one dirty itself, as a
+     program could: it renames its file's entry in DOS's buffer of
+     W1's directory and marks it dirty, without writing it. The change
+     then goes ahead, the renamed entry is in the old image (only that
+     write puts it there), and the new image has nothing of it.
+  This needs no knowledge of DOS's buffer list (only the test reads it),
+  so it holds for any DOS that has
+  AH=0Dh and the SFT. Device attribute bit 11 (open/close) is still not
+  adopted: the open-to-write check gives writable drives what it would,
+  without stopping an installer that left a file open to read.
+- **Durability**: a write is on the host when the host driver returns,
+  modulo the host's own caches (a write-back cache below IO.SYS, S3,
+  holds it until it flushes). No power-loss atomicity is claimed. A
   torn multi-sector write can leave the image like a floppy pulled
-  mid-write. Use working copies of valuable images.
-- **Partial writes, media failures**: return the host's error with the
-  count done. Further writes are not retried automatically.
-- **The image's date and time** are not changed by in-place sector
-  writes. EJECT of a writable mount that wrote can set them through
-  its handle (INT 21h AX=5701h). Decide in M7.
+  mid-write. Use working copies of valuable images. Persistence:
+  across a swap, EJECT and MOUNT again, and a reboot (*verified*).
+- **Partial writes, media failures**: the host's error is returned
+  with the count of sectors done (a short count with no error is a
+  write fault, 0Ah), so DOS raises its critical error for the virtual
+  drive. Nothing is retried. The count is the sectors of the host
+  requests that completed (a request is cut at an extent's end, and at
+  64 sectors), and of the one that failed, the count the host driver
+  returned for it **if it is fewer than asked**; else none of it: a
+  driver that fails may leave the count it was given as it was, and one
+  that says more than asked cannot be believed. So the count never says
+  more sectors were written than were. *Verified* with PWRITE (calling
+  VFD's driver itself, a bad host sector making the BIOS write the
+  sectors before it and fail): inside one extent and in the second of
+  two, the count is the first request's and what IO.SYS returns for
+  the failed one, which on GR-DOS is none (PWRITE on C: itself shows it:
+  IO.SYS makes one BIOS call a request, and returns 0 when it fails,
+  though the BIOS wrote some), and exactly the sectors before the bad
+  one are on the host. With DRVSTUB failing reads of a host request
+  (reads may go through a layer, writes may not: S2), VFD returns the
+  driver's count of 3 when it is fewer than asked, 0 when the driver
+  leaves the count as asked or says more, and after a first request
+  done its sectors and the 3. *Verified* with WFAIL, every host disk
+  write failing: the critical error is on A:, the program's writes
+  fail, and C: stays clean (`fsck.fat`).
+- **The image's date and time**: in-place writes leave the directory
+  entry alone, so VFD sets the date and time (INT 21h AX=5701h, through
+  its handle) of an image that was written, when it comes out (a
+  change, EJECT, UNLOAD), as DOS would for a file it wrote; an image
+  only read keeps its own (*verified* both ways). **If DOS will not
+  set them** (an error, or a critical error failed), the change goes
+  on, since what was written is on the host and only the date is old,
+  but it is not taken as done: EJECT, MOUNT and UNLOAD say "could not
+  set the date and time of 'NAME' (DOS error N)" and end with status 2;
+  an insertion keeps the error, and INSERT (status 2) and STATUS say
+  "A: could not set the date and time of the image it last gave up (DOS
+  error N)" until the next insertion. The image's handle is closed and
+  the slot cleared as after a good stamp. *Verified* with FAULT making
+  AX=5701h fail: EJECT says so and the image can be mounted again at
+  once (its handle closed); an insertion goes on and INSERT and STATUS
+  say so; the image has what was written, and its old date.
 
 ### Host coherence (D11)
 
@@ -625,18 +748,30 @@ sectors, other operations or later in the mount. (D9's sharing check is
 different: it writes nothing, and it establishes a precondition, S4,
 whose guarantee comes from SHARE's documented and tested behavior.)
 
-**The supported configuration**, all five required, checked at every
-`--rw` MOUNT:
+**The supported configuration**, all six required, checked at every
+`--rw` MOUNT and insertion:
 
 | | Condition | Why it is needed | Checked by | Status |
 |---|---|---|---|---|
-| S1 | The DOS version is on VFD's tested list: at first MS-DOS 4.00 (GR-DOS) only. Others join after the M7 tests pass on them. | S5 relies on how that version's disk reset treats buffers, which differs between versions | INT 21h AH=30h, and the OEM byte | M7 |
-| S2 | The host drive's DPB points to **IO.SYS's own block driver** (the first DPB's, in IO.SYS's segment), as at boot: no driver-level cache, compressor or disk manager replaces it. | VFD calls that driver itself. Anything between DOS and the driver could hold sectors VFD does not see | Compare the driver address in the host DPB with the first DPB's, at MOUNT **and before every write**; if it has changed, writes fail with "write protect" and STATUS says why (reads go on through the DPB's driver) | Design (as the phantom rule's check); M7 test with a stub driver-level layer |
-| S3 | Below that driver, only INT 13h: nothing, or a cache or disk manager that hooks INT 13h. | Coherent **by construction**: every sector VFD reads or writes is read or written by IO.SYS's own code, with the same INT 13h calls it makes for DOS; whatever hooks INT 13h sees one stream and cannot tell them apart | Follows from S2 | Argument. M7 tests it with a write-back INT 13h cache built for the test (`tests/`) and with any freely redistributable cache; named products are listed as tested only after that |
-| S4 | No one else can open the image: VFD's read/write deny-all handle, SHARE enforced. | Excludes host DOS buffers dirtied by others, and others reading stale data | D9's probe (non-destructive) | Sharing *verified* (D9 table, deny-all row); M7 with writes |
-| S5 | DOS holds **no buffer for the image's sectors** when VFD first writes: the clean ones from MOUNT's verify are invalidated. | A clean buffer would serve stale data to a later DOS read, and is the only way DOS gets one (S4) | MOUNT calls INT 21h AH=0Dh after the verify. MS-DOS 4's `$DISK_RESET` calls `FlushBuf` with `FROM_DISK_RESET`, which writes every dirty buffer and then invalidates **every** buffer, clean ones too (`DOS/BUF.ASM`, "Zap") | From the MS-DOS 4.00 source; M7 tests it on GR-DOS with a scratch image |
+| S1 | The DOS version is on VFD's tested list: at first MS-DOS 4.00 (GR-DOS) only. Others join after the M7 tests pass on them. | S5 relies on how that version's disk reset treats buffers, which differs between versions (and the handle hand-over to the resident copy, below, on DOS 4's SFT) | INT 21h AH=30h: 4.00, OEM FFh (Microsoft) or 0 (IBM), the two builds of the same source | *Verified*: FAULT making DOS say 5.00 refuses `--rw`, and not a read-only MOUNT |
+| S2 | The host drive's DPB points to **IO.SYS's own block driver**, as at boot: no driver-level cache, compressor or disk manager replaces it. | VFD calls that driver itself. Anything between DOS and the driver could hold sectors VFD does not see | IO.SYS's driver is found where no DPB can change it: **DOS's chain of device drivers**, the last block device in it (CONFIG.SYS's drivers come before IO.SYS's own, which end the chain), which must be in IO.SYS's segment (70h); else `--rw` is refused. (M7 first took the first DPB's driver, which a layer installed before VFD would have replaced too.) The driver address in the host DPB is compared with it at MOUNT **and before every write**; if it has changed, writes fail with "write protect" and STATUS says why (reads go on through the DPB's driver) | *Verified* with DRVSTUB, a forwarding layer: put in every DPB on IO.SYS's driver, the first one's too, before VFD is installed, `--rw` refused; put in C:'s DPB before MOUNT, `--rw` refused; after it, writes get write protect, reads go on, STATUS says why; taken away, writes work again |
+| S3 | Below that driver, only INT 13h: nothing, or a cache or disk manager that hooks INT 13h. | Coherent **by construction**: every sector VFD reads or writes is read or written by IO.SYS's own code, with the same INT 13h calls it makes for DOS; whatever hooks INT 13h sees one stream and cannot tell them apart | Follows from S2 | Argument, and *verified* with WBCACHE, a write-back INT 13h cache built for the test: VFD's and DOS's writes held in it, read back through it, MOUNT's compare through it, everything on the host after it flushes. No freely redistributable cache tested yet; named products are listed as tested only after that |
+| S4 | No one else can open the image: VFD's read/write deny-all handle, SHARE enforced. | Excludes host DOS buffers dirtied by others, and others reading stale data | D9's probe (non-destructive) | *Verified*: with a `--rw` mount, opening the image to read (as COPY does) or to write, deleting and renaming it are refused |
+| S5 | DOS holds **no buffer for the image's sectors** when VFD first writes: the clean ones from the image's checks are invalidated. | A clean buffer would serve stale data to a later DOS read, and is the only way DOS gets one (S4) | MOUNT calls INT 21h AH=0Dh after the verify, and an insertion (INSERT, the chooser) after its checks (the BPB and spot-check reads go through DOS), before the image is put in the drive; a critical error there refuses it. MS-DOS 4's `$DISK_RESET` calls `FlushBuf` with `FROM_DISK_RESET`, which writes every dirty buffer and then invalidates **every** buffer, clean ones too (`DOS/BUF.ASM`, "Zap") | From the MS-DOS 4.00 source; *verified* on GR-DOS with `BUFFERS=60`: an image written through VFD and ejected reads back through DOS as written; after an insertion of W1, BUFS finds no buffer of DOS's holding one of W1's sectors on C:, and W1 written then reads back; with FAULT reading the image through DOS as the safe point opens it (as an on-access scanner would, after the insertion's first reset), a read-only drive's insertion keeps that buffer and a `--rw` drive's drops it |
+| S6 | **The image's clusters are its own**: no other file or directory on the host volume shares one (no cross-link). | D9's deny-all handle protects the file, not its clusters: on a cross-linked volume another file's chain can run into the image's clusters, or start in them, and VFD's writes would change that file | At MOUNT and every insertion, through the host driver, after DOS's buffers are written: (1) **every FAT entry**, every copy the same: exactly as many point into the image's clusters as its own chain has links, and none at its first; (2) **every directory**, from the root down (32 deep at most, and no more directory clusters than the volume has, else refused as not checkable): no entry in use, a file's or a directory's, starts in the image's clusters but the image's own, once. Every chain starts at a directory entry and goes on through FAT entries, so nothing else reaches them; a lost chain running into them shows in the count. "Clusters of its own", below | *Verified* (the rwxl boot) with XLINK making two cross-links on a copy of C:: a file deep in subdirectories whose entry starts in an image's third cluster, and a file whose chain runs on into another image's: `--rw` refused for both, by MOUNT and by an insertion (the drive left empty, STATUS saying why), read-only allowed; a clean image on the same volume mounted `--rw` and written; the cross-linked files unchanged |
 
-What the remaining places could hold, under S1 to S5:
+**Clusters of its own** (S6). The scan reads the whole FAT and every
+directory of the host volume at each `--rw` MOUNT and insertion, through
+the host driver (as the FAT chain check does), with one directory
+sector buffer and a frame a directory level in the resident part
+(1,288 bytes with the code). It costs a read of the FAT (once a copy)
+and of every directory: on GR-DOS's 32 MB test disk it is not
+noticeable; on a large, full disk on an 8088 it can take a few
+seconds, and only `--rw` pays it. A volume that fails it should be
+checked with CHKDSK; read-only mounts do not need it, since they
+cannot damage the host.
+
+What the remaining places could hold, under S1 to S6:
 
 | Where | Why it is safe in the supported configuration |
 |---|---|
@@ -646,7 +781,7 @@ What the remaining places could hold, under S1 to S5:
 | Write-behind in an S3 cache | Not a coherence issue (one stream); a durability one, documented |
 
 **Refused**, with a message saying which condition failed: any of S1 to
-S5 not met, the image not openable read/write deny-all (read-only
+S6 not met, the image not openable read/write deny-all (read-only
 attribute, open elsewhere), a host that is not a local FAT12/FAT16 block
 device with 512-byte sectors. Read-only mounts need only D9: they cannot
 damage the host.
@@ -657,8 +792,9 @@ own sector cache while leaving the DPB alone (for example by patching
 IO.SYS's code in place). No such product is known; if one is found it
 is listed.
 
-**A diagnostic, not an authorization.** M7 adds a test helper (and
-possibly `VFD CHECK`) that creates a **scratch file** on the host drive,
+**A diagnostic, not an authorization** (not built in M7: left for M8,
+where real caches and disk managers are evaluated on hardware). A test
+helper (and possibly `VFD CHECK`) that creates a **scratch file** on the host drive,
 writes and reads it through the host driver and through DOS in
 patterns, and deletes it. It is used to evaluate a configuration before
 adding it to the supported list, and to report problems. It never
@@ -944,9 +1080,9 @@ milestone that settles it:
 | Risk | Milestone |
 |---|---|
 | The DOS 3.3/5.0 layouts (DPB, CDS, SFT, list of lists) are untested; VFD picks them by version. | M8: run the GR-DOS test steps on those DOSes outside CI, as licensed copies allow |
-| How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps. | M7 |
+| ~~How to detect DOS's dirty buffers for the virtual drive without calling DOS, for writable swaps.~~ Not needed: the swap happens where DOS may be called, which writes them (AH=0Dh; "Writable media"). | M7, closed |
 | Lifetime protection depends on SHARE (6,304 bytes on GR-DOS): is it present on nanite's DOS? Without it, MOUNT is refused (D9). | M8, on nanite |
-| Host coherence for writes: each row of the table under "Host coherence" not yet verified. **Release blocker for `--rw`.** | M7 |
+| ~~Host coherence for writes: each row of the table under "Host coherence" not yet verified.~~ Verified for the supported configuration (D11, S1 to S6) on GR-DOS; other DOS versions and real caches are refused or untested (M8). | M7, closed |
 | Installers that use INT 13h directly on A: would need the hybrid INT 13h hook. **Silpheed does not** (verified, "Direct BIOS access"). | M2: the same procedure for the Sierra installer |
 | Nanite's BIOS and DOS: is A: a phantom by the rule above (equipment word, IO.SYS unit), with its CDS entry blank or in use (Q1)? VFD handles both. | M8, on hardware |
 | The 64-extent cap per image, against real fragmentation on CF. 64 works and 65 is refused (verified); how fragmented real images get is unmeasured. | M8, on nanite's CF; the error says to copy the image |
@@ -959,7 +1095,9 @@ milestone that settles it:
 - Q2: resolved in M3: the device chain is not needed. CHKDSK needed the
   generic IOCTL GET DEVICE PARAMETERS, which the driver now answers;
   MEM and DIR work. FORMAT and DISKCOPY write, and are refused on a
-  read-only drive; M7 revisits them.
+  read-only drive; on a `--rw` drive they are not supported (they use
+  the generic IOCTL's track functions, which VFD does not offer) and
+  not tested: M7's writes are DOS's file calls and INT 26h.
 - Q3: resolved by D9: yes, and SHARE is required.
 - Q4: resolved in M2: a mount without SHARE is never offered. A
   read-only one could not damage the host, but could serve another

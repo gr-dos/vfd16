@@ -31,6 +31,12 @@
 ;                            installation check (INT 2Fh AX=D600h), ask
 ;                            for image in d:, so that it is pending
 ;                            while that command runs
+;   VFDX NEST d:             during an INT 25h read of d:, from INT 13h,
+;                            a request of its own to d:'s driver (READ
+;                            of sector 0): refused, "not ready", while
+;                            the first goes on?  Prints "inner STATUS"
+;                            (hex), "outer CF" and "same N" (1: the
+;                            first's sector as read again after)
 ;   VFDX STATE d: a b        the caller's PSP, extended error and INT 23h
 ;                            and 24h, before and after a safe point that
 ;                            puts a in (and b, which is refused), and
@@ -45,13 +51,17 @@
 
 old13:  dd 0
 old2f:  dd 0
-mode13: db 0                            ; 1 DRIVER, 2 RUNNING
+mode13: db 0                            ; 1 DRIVER, 2 RUNNING, 3 NEST
 done13: db 0
 indosp: dd 0
 ; the INT 13h hook's record
 r_q1:   dw 0                            ; VFD's query: AX
 r_q2:   dw 0                            ; and CX (insertions)
 r_q3:   dw 0
+r_nest: dw 0FFFFh                       ; NEST: the inner request's status
+nrq:    times 1Eh db 0                  ; and the request
+nstrat: dd 0
+nintr:  dd 0
 r_indos: db 0
 r_ask:  db 0FFh
 armed2f: db 0
@@ -81,6 +91,8 @@ int13:  cmp byte [cs:mode13], 0
         push cs
         pop ds
         les di, [indosp]
+        cmp byte [mode13], 3
+        je .nest
         cmp byte [mode13], 1
         jne .run
         ; DRIVER: VFD's driver is busy (INT 25h on d:); ask, then offer
@@ -129,6 +141,20 @@ int13:  cmp byte [cs:mode13], 0
         call query
         mov [r_q1], ax
         mov [r_q2], cx
+        jmp .out
+.nest:  ; NEST: inside VFD's request, one more to its driver
+        mov bl, [drv1]
+        call query
+        test ah, 8
+        jz .out
+        mov byte [done13], 1
+        push cs
+        pop es
+        mov bx, nrq
+        call far [nstrat]
+        call far [nintr]
+        mov ax, [nrq + 3]
+        mov [r_nest], ax
 .out:   pop es
         pop ds
         pop di
@@ -198,6 +224,8 @@ main:   cld
         je command
         cmp ax, 'ST'
         je state
+        cmp ax, 'NE'
+        je nest
         mov dx, s_usage
         jmp die
 
@@ -560,6 +588,90 @@ driver: mov ah, 34h
         call putax
         jmp ok
 
+; ---- NEST -------------------------------------------------------------
+nest:   mov dl, [drv1]                  ; d:'s driver, unit and media
+        inc dl
+        push ds
+        mov ah, 32h
+        int 21h
+        mov al, [bx + 1]
+        mov ah, [bx + 17h]
+        les di, [bx + 13h]
+        pop ds
+        mov [nrq + 1], al
+        mov [nrq + 0Dh], ah
+        mov ax, [es:di + 6]
+        mov [nstrat], ax
+        mov [nstrat + 2], es
+        mov ax, [es:di + 8]
+        mov [nintr], ax
+        mov [nintr + 2], es
+        mov byte [nrq], 1Eh
+        mov byte [nrq + 2], 4           ; INPUT, sector 0
+        mov word [nrq + 0Eh], buf + 1024
+        mov [nrq + 10h], ds
+        mov word [nrq + 12h], 1
+        call hook13
+        mov byte [mode13], 3
+        mov al, [drv1]                  ; one INT 25h read: VFD's request
+        mov cx, 1
+        xor dx, dx
+        mov bx, buf
+        int 25h
+        pop ax
+        sbb al, al
+        and al, 1
+        mov [t_al], al
+        mov byte [mode13], 0
+        call unhook13
+        mov al, [drv1]                  ; again, with nothing in its way
+        mov cx, 1
+        xor dx, dx
+        mov bx, buf + 512
+        int 25h
+        pop ax
+        mov si, buf
+        mov di, buf + 512
+        push ds
+        pop es
+        mov cx, 256
+        repe cmpsw
+        mov al, 1
+        je .same
+        mov al, 0
+.same:  mov [t_d1c], al
+        mov dx, s_inner
+        call putsn
+        mov ax, [r_nest]
+        push ax
+        mov al, ah
+        call hex2
+        pop ax
+        call hex2
+        call nl
+        mov dx, s_outer
+        mov al, [t_al]
+        call putal
+        mov dx, s_same
+        mov al, [t_d1c]
+        call putal
+        jmp ok
+
+hex2:   push ax
+        mov cl, 4
+        shr al, cl
+        call .d
+        pop ax
+        and al, 0Fh
+.d:     add al, '0'
+        cmp al, '9'
+        jbe .p
+        add al, 7
+.p:     mov dl, al
+        mov ah, 2
+        int 21h
+        ret
+
 ; ---- RUNNING ----------------------------------------------------------
 running:
         mov ah, 34h
@@ -859,7 +971,7 @@ e_ax:   dw 0
 e_bx:   dw 0
 e_ch:   db 0
 e_psp:  dw 0
-s_usage: db 'vfdx: FLAGS, CANCEL, GATES, DRIVER, RUNNING, COMMAND or STATE', 13, 10, '$'
+s_usage: db 'vfdx: FLAGS, CANCEL, GATES, DRIVER, RUNNING, NEST, COMMAND or STATE', 13, 10, '$'
 s_nl:   db 13, 10, '$'
 s_insert: db 'insert $'
 s_flkept: db 'caller flags kept$'
@@ -896,6 +1008,9 @@ s_rbusy: db 'driver busy $'
 s_rpend: db 'pending then $'
 s_rins: db 'inserted then $'
 s_after: db 'after: $'
+s_inner: db 'inner $'
+s_outer: db 'outer $'
+s_same: db 'same $'
 s_armed: db 'armed$'
 s_ctrl: db 'nothing pending:$'
 s_good: db 'a good image:$'
