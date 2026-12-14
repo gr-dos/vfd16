@@ -41,7 +41,7 @@ M8 and the MVP stay open.
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(14,000 bytes) as a block device with two units:
+(14,496 bytes) as a block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first

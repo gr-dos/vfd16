@@ -2,8 +2,8 @@
 
 ## VFD.COM, measured (M7)
 
-`VFD.COM` stays resident in **14,000 bytes** of conventional memory,
-serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  0036B0
+`VFD.COM` stays resident in **14,496 bytes** of conventional memory,
+serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  0038A0
 Program`, and the CI test checks that line against the size VFD
 reports. It allocates no EMS, XMS or upper memory, frees its
 environment and closes its standard handles before going resident. It
@@ -33,11 +33,12 @@ keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 | The driver's stack (its own: IO.SYS's driver, INT 13h and its hooks, and hardware interrupts run on it; it may run inside the safe point, when its DOS calls write a `--rw` drive's buffers) | 768 |
 | M7, writes: the driver's write path and the check of the host drive's driver before each write; at an insertion, the check for files open to write, DOS's buffers written, the date stamp and its failure kept, DOS's buffers dropped after the checks; the scan of open files (moved from the transient part, 97), the date stamp (58), the open's mode; the host's count of a failed request; a request made while one is served refused; the stacks' unused bytes reported (INT 2Fh AL=4); IO.SYS's driver kept apart from the first DPB's; per drive, three flags; the host request's command, the scan's filter | 589 |
 | M8: files open for writing on a `--rw` drive reported at a change, not refused (as a floppy's): a flag a drive, STATUS's and the query's report | 24 |
+| M8's review: such a change made only with the user's yes: the chooser's question (drawn over the list, its keys, its text), the check from memory through the list of lists kept, INT 2Fh AL=5 (insert with a yes) and AL=6 (the generation), the safe point's check of the yes; per drive, the yes, its generation and the drive's (5 bytes); the report only once the change is made | 496 |
 | Jump to the transient part, alignment, rounding to a paragraph | 13 |
-| **Total** | **14,000** |
+| **Total** | **14,496** |
 
 M1's prototype took 2,112 bytes, M2's one-drive VFD 2,160, and M3's
-two-drive VFD 3,040, M4's 6,576, M5's 10,944, M6's 11,328. M7 adds 2,640 for writes: the write path and its checks (589), the check that a `--rw` image's clusters are its own (1,288 with its buffer), and stacks of their own for the safe point and the driver (768 more than M6's one stack), each filled at the start so that the tests can see how much of it was ever used (design.md, "VFD's stacks"). M6 added 384: the configurable hotkey and the keyboard state the chooser keeps (32 keys typed ahead, the BIOS's buffer checked before it is touched). M5 added 4,368 for the chooser: M8 adds 32: changes no longer refused for files open to write, reported instead (24), and rounding.
+two-drive VFD 3,040, M4's 6,576, M5's 10,944, M6's 11,328. M7 adds 2,640 for writes: the write path and its checks (589), the check that a `--rw` image's clusters are its own (1,288 with its buffer), and stacks of their own for the safe point and the driver (768 more than M6's one stack), each filled at the start so that the tests can see how much of it was ever used (design.md, "VFD's stacks"). M6 added 384: the configurable hotkey and the keyboard state the chooser keeps (32 keys typed ahead, the BIOS's buffer checked before it is touched). M5 added 4,368 for the chooser: M8 adds 528: changes with files open to write no longer refused outright, reported instead (24), then, after the review, asked for first (496), and rounding.
 its code, the catalog, the screen it covers and a stack of its own. M4
 added 3,536: the checks, moved from the
 transient part so that the safe point can run them, the safe point
@@ -73,7 +74,7 @@ the text-mode chooser:
 | Screen save under the popup (40 × 17 cells × 2) | 1,360 | measured (M5); the program can't be asked to redraw, so it must be saved |
 | Restore information (CDS, DPB link, NUMIO, vectors) | 2 × 100 + 44 | |
 | Stacks: the driver's, the safe point's and the chooser's | 1,792 | measured (M7): each its own; the chooser waits for keys with interrupts nesting on its stack, while the driver may be called, and the driver may run inside the safe point |
-| **Total** | **≈ 11 KB** | M8 measures 14,000 (M7 13,968) with writes (the cluster check and the stacks of their own, 2 KB of it, came with them), M6 11,328 with everything but writes; M4 had revised the estimate from 8.2 KB to 9.6 KB (the checks cost more), and M5 to 11 KB (a stack of the chooser's own, and the saved screen kept whole) |
+| **Total** | **≈ 11 KB** | M8 measures 14,496 (M7 13,968) with writes (the cluster check and the stacks of their own, 2 KB of it, came with them), M6 11,328 with everything but writes; M4 had revised the estimate from 8.2 KB to 9.6 KB (the checks cost more), and M5 to 11 KB (a stack of the chooser's own, and the saved screen kept whole) |
 
 Outside VFD: **SHARE** is required (D9), and takes 6,304 bytes on
 GR-DOS. Each mounted image holds one SFT entry

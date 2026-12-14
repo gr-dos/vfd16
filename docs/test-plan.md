@@ -549,7 +549,7 @@ Outside CI (licensed media, given by path; never in this repository):
   with no floppy drive: MOUNT on A: and B:, DIR and COPY, an insertion,
   the chooser at a PAUSE, EJECT, STATUS, `--rw` refused (S1), UNLOAD
   leaving DOS's drive tables (DOSDUMP) as they were; MS-DOS 5.00's MEM
-  shows VFD's 14,000 bytes; the images unchanged.
+  shows VFD's 14,496 bytes; the images unchanged.
 
 In CI, added in M8 (`tests/grdos.sh`):
 

@@ -45,7 +45,7 @@ On the machine's C: (CF), in `C:\VFD`:
 5. `VFD`: **record** the line ("A: is ..., N sectors in E extents on
    C:"). E is how fragmented the copy is on the CF; for each image
    used below, record E (design.md: the 64-extent cap).
-6. `MEM /C` again: VFD's size should be 14,000 bytes. **Record** it.
+6. `MEM /C` again: VFD's size should be 14,496 bytes. **Record** it.
 
 ## 2. Speed
 
