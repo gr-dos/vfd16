@@ -2316,9 +2316,11 @@ rwimg() { rm -f got.img; mcopy -n -i "$1/hd.img@@$HD_OFFSET" "::RW/$2.IMG" got.i
 # The rw boot: refusals; DOS writes (create, copy, delete, rename,
 # directory) and INT 26h on a --rw W1; host access to it refused
 # (S4); a swap to W2 and back, EJECT and MOUNT again; DIRTY's disk
-# change with a file open to write (refused), then with a buffer of
-# W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3 (it goes
-# to W1, not W2); INT 26h across FRAG.IMG's extents; the
+# changes with a file open to write (to W2 and back to W1: they go on,
+# as a floppy's do, DOS's buffers written to W1 first; the file closed
+# with W1 back in gets its size there, and W2 nothing), then with a
+# buffer of W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3
+# (it goes to W1, not W2); INT 26h across FRAG.IMG's extents; the
 # host's writes failing (WF); NW mounted --rw and ejected unwritten;
 # W1 put in by an insertion (at the safe point), with no buffer of
 # DOS's holding one of its sectors after its checks (S5), then
@@ -2372,7 +2374,7 @@ vfd eject a: >c:\o21.txt
 call rc 21
 vfd mount a: c:\rw\w1.img --rw >c:\o22.txt
 dir a: >c:\o23.txt
-dirty a:\dirty.txt C:\RW\W2.IMG >c:\o24.txt
+dirty a:\dirty.txt C:\RW\W2.IMG C:\RW\W1.IMG >c:\o24.txt
 vfd >c:\o25.txt
 vfd mount a: c:\images\frag.img --rw >c:\o26.txt
 call rc 26
@@ -2430,10 +2432,11 @@ check "rw: N1.DAT kept across a swap" cmp -s OUT/N1AGAIN.DAT ../n1.dat
 rc 21 0
 says 23 "N1       DAT     30000"
 says 23 "HELLO    TXT"
-says 24 "open: reason 14 pending 0"
+says 24 "open: reason 00 pending 0 files 1"
+says 24 "back: reason 00 pending 0 files 1"
 says 24 "marked 01"
 says 24 "dirty 01"
-says 24 "closed: reason 00 pending 0"
+says 24 "closed: reason 00 pending 0 files 0"
 says 25 "A: is C:\\RW\\W2.IMG"
 rc 26 0
 says 27 "wrote 64"
@@ -2576,7 +2579,9 @@ cd ..
 # insertion: FAULT 16384 reads an image through DOS as the safe point
 # opens it (an on-access scanner), leaving a sector of it in DOS's
 # buffers; a read-only drive's insertion keeps that buffer (BUFS sees
-# it), a --rw drive's drops it after its checks.
+# it), a --rw drive's drops it after its checks.  Files open for
+# writing (HOLD X): an insertion, MOUNT and EJECT go on, as a floppy's
+# change would, and say so.
 rd=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET IMAGES/FRAG.IMG read 50) || exit 2
 nwrange=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET RW/NW.IMG range) || exit 2
 set -- $rd
@@ -2651,6 +2656,15 @@ fault 0 >nul
 vfd >c:\o43.txt
 vfd unload >c:\o44.txt
 call rc 44
+vfd mount a: c:\rw\w2.img --rw >c:\o45.txt
+hold X a:\stamp1.txt >c:\o46.txt
+vfd insert a: c:\rw\nw.img >c:\o47.txt
+call rc 47
+vfd >c:\o48.txt
+vfd mount a: c:\rw\w2.img --rw >c:\o49.txt
+call rc 49
+vfd eject a: >c:\o50.txt
+call rc 50
 EOS
 sed -i "s/@V1@/$2/; s/@S1@/$1/; s/@V2@/$5/; s/@S2@/$3/; s/@NWRANGE@/$nwrange/; s/@W1RANGE@/$w1range/" rwconf/steps.txt
 BASE=rw.base.img bootc rwconf
@@ -2710,6 +2724,19 @@ says 41 "A: is C:\\RW\\W1.IMG"
 says 42 "buffers for C: 0"
 says 43 "A: is C:\\RW\\W1.IMG"
 rc 44 0
+# M8: files open for writing do not stop a change, as on a floppy;
+# VFD says they were open
+says 46 "held"
+rc 47 0
+says 47 "A: is C:\\RW\\NW.IMG"
+says 47 "A: changed its disk with files open for writing on it"
+says 48 "A: changed its disk with files open for writing on it"
+rc 49 0
+says 49 "vfd: A: changed its disk with files open for writing on it"
+says 49 "A: is C:\\RW\\W2.IMG"
+rc 50 0
+says 50 "vfd: A: changed its disk with files open for writing on it"
+says 50 "A: ejected"
 dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "rwconf: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 cd ..

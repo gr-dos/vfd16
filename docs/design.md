@@ -24,7 +24,7 @@ rest is analysis, with the milestone that will verify it.
 | D4 | Extents are **validated** before use. At MOUNT the whole image is read through DOS and through the extents and compared. At each later insertion (INSERT, the chooser) the image is opened afresh and every MOUNT check is made again, through DOS and the host driver, with a spot check of each extent instead of the whole compare. | Verified (M4) |
 | D5 | **The chooser does no disk I/O.** It only records the image chosen (INT 2Fh AH=D6h AL=1, safe from an interrupt). The image goes in at the next safe point (D12); DOS sees "changed" at its next media check. No request is ever split across images. | Verified (M4, with INSERT and MIDSWAP; M5, with the chooser, typed at through QEMU's keyboard) |
 | D6 | **Media change** by answering "changed" to the next media check and returning the new image's BPB. Different geometries work. | Verified (M4: all eight standard formats, 160K to 2.88M, three times over) |
-| D7 | **Writes** (M7, `--rw`): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. Before a writable drive's image comes out, DOS's buffers are written to it (INT 21h AH=0Dh, where DOS may be called) and no file may be open on it to write; else it stays in. A written image's date and time are set when it comes out. | Verified (M7): DOS file writes and INT 26h, persistence across swap, EJECT, MOUNT and reboot, a change refused with a file open to write and done with DOS's buffers dirty, host write failures |
+| D7 | **Writes** (M7, `--rw`): fixed-size, in-place sector writes to the validated extents through the host driver, synchronous, with no allocation. Before a writable drive's image comes out, DOS's buffers are written to it (INT 21h AH=0Dh, where DOS may be called); else it stays in. Files open on it to write do not stop it, as they do not stop a floppy's change (M8: Silpheed's installer holds one open while it asks for disk 2); VFD says they were. A written image's date and time are set when it comes out. | Verified (M7, M8): DOS file writes and INT 26h, persistence across swap, EJECT, MOUNT and reboot, changes with a file open to write and with DOS's buffers dirty, host write failures; Silpheed's install |
 | D8 | Minimum: **8088/8086, DOS 3.10+** (CDS, INT 2Fh AX=12xxh, TRUENAME). DOS 2.x is out of scope. | Needs 3.10; tested on 4.00 only; verified on an 8086 |
 | D9 | **The image stays open, owned by VFD, for the whole mount**, in a sharing mode that denies writing (read-only mounts) or all access (writable mounts), **with SHARE required and probed**. Without enforced sharing, MOUNT is refused; there is no override. | Verified (M2, read-only): with VFD holding an image, delete, FCB delete, rename, truncate, open for writing, attribute changes and COPY's open are refused; without SHARE, MOUNT is refused |
 | D10 | **The BPB is checked, never repaired.** A boot-sector BPB is used only if it is self-consistent and matches the image's size. A standard BPB is synthesized only for a DOS 1 disk (160K to 360K, no BPB, FAT starting with the format's media byte). Anything else is refused. | Verified |
@@ -657,16 +657,33 @@ Implemented in M7, and *verified* in `make test` (the `rw`, `rwconf`,
   buffers at swap time", decided). Before a `--rw` drive's image comes
   out (an insertion at the safe point, MOUNT of another image, EJECT,
   UNLOAD), with the image still in the drive:
-  1. **No file may be open on it to write** (an SFT entry for the
-     drive's DPB, open for writing, read/write, or through an FCB). A
-     handle left open would write its next clusters onto the next disk.
-     Else the change is refused and the image stays: an insertion with
-     the reason in STATUS ("A: kept its disk: files are open for
-     writing on the drive"), MOUNT and EJECT with status 2. UNLOAD
-     already refuses with any file open. Files open only to read are
-     allowed, as on a read-only drive (they read the new disk, as with
-     a real floppy). *Verified* with DIRTY: a change asked for with a
-     file open to write is refused, the old image stays.
+  1. **Files open on it to write** (an SFT entry for the drive's DPB,
+     open for writing, read/write, or through an FCB) **do not stop
+     it**, as they do not stop a floppy's change; VFD says they were
+     open: the insertion in STATUS and INSERT ("A: changed its disk
+     with files open for writing on it", until the next insertion; INT
+     2Fh AL=3, AH bit 4), MOUNT and EJECT on their output (status 0).
+     UNLOAD still refuses with any file open. M7 refused the change
+     instead; M8 found that Silpheed's installer depends on it, as
+     installers may: `INSTALL.EXE` keeps `RESOURCE.CFG` open for
+     writing, written and its entry already stamped, while its batch
+     file asks for disk 2, and closes it when it exits, with disk 2 in
+     the drive. On a floppy that is harmless: MS-DOS 4's close
+     (`DOS/CLOSE.ASM`, `DOS_CLOSE`) reads the directory entry where the
+     file's was and updates it **only if the name there is the
+     file's** (`MetaCompare`), so on another disk it writes nothing.
+     With VFD the same happens: the drive says "changed", DOS reads the
+     new image's directory, the name differs. What a handle kept open
+     across a change can still do, it does on a floppy too: a write
+     through it lands on the disk in the drive, and a close updates a
+     directory entry of the same name in the same place, as on a disk
+     made from the same master; VFD keeps all of it inside the images
+     (the host is safe: every write is inside the image's extents).
+     *Verified* with DIRTY: with its file open to write, a change to W2
+     and back to W1 both go on, and the close with W1 back in gives the
+     file its size there, W2 nothing; with HOLD keeping a file open to
+     write, INSERT, MOUNT and EJECT go on and say so; Silpheed's
+     install, below.
   2. **DOS's buffers are written to it** (INT 21h AH=0Dh, at the safe
      point or the command, where DOS may be called: D12): DOS holds
      dirty buffers for the drive only for the image in it, so they go
@@ -681,8 +698,8 @@ Implemented in M7, and *verified* in `make test` (the `rw`, `rwconf`,
   This needs no knowledge of DOS's buffer list (only the test reads it),
   so it holds for any DOS that has
   AH=0Dh and the SFT. Device attribute bit 11 (open/close) is still not
-  adopted: the open-to-write check gives writable drives what it would,
-  without stopping an installer that left a file open to read.
+  adopted: it would make DOS refuse the swap an installer is waiting
+  for ("invalid disk change") whenever a file is open on the drive.
 - **Durability**: a write is on the host when the host driver returns,
   modulo the host's own caches (a write-back cache below IO.SYS, S3,
   holds it until it flushes). No power-loss atomicity is claimed. A

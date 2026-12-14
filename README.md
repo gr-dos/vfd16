@@ -33,7 +33,7 @@ issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(13,968 bytes) as a block device with two units:
+(14,000 bytes) as a block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -104,9 +104,11 @@ mid-write.
 Before a writable drive's disk changes (the chooser, `INSERT`,
 `MOUNT`, `EJECT`, `UNLOAD`), VFD has DOS write what it still holds for
 the drive to the image in it, so that nothing meant for one disk lands
-on the next, and refuses the change, keeping the disk in, while a file
-is open on the drive to write (`STATUS` says "A: kept its disk: files
-are open for writing on the drive"). A written image gets the date and
+on the next. As with a floppy, a file left open on the drive to write
+does not stop the change (some installers keep one open while they ask
+for the next disk); VFD says so ("A: changed its disk with files open
+for writing on it"), and DOS updates the file's directory entry at the
+close only on a disk that has it. A written image gets the date and
 time it was taken out; if DOS will not set them, the change still
 happens (what was written is on the disk), and VFD says so: `EJECT`,
 `MOUNT` and `UNLOAD` with status 2, `INSERT` and `STATUS` for a change

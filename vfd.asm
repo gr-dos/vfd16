@@ -130,6 +130,9 @@ struc S
 .stamperr:  resb 1              ; the DOS error setting them failed with,
                                 ; for the image the last insertion took
                                 ; out (0: none; STATUS reports it)
+.openwr:    resb 1              ; 1: files were open on the drive for
+                                ; writing when the last insertion took
+                                ; its image out (STATUS says so)
 .mend:
 .order:     resb 1              ; 0: free; else 1, 2: the order attached
 .oldnumio:  resb 1              ; the number of block drives before
@@ -163,7 +166,9 @@ E_DIFFER   equ 17
 E_CRIT     equ 18
 E_CLEANUP  equ 19               ; an image VFD is done with will still not close
                                 ; (from here on, the drive keeps its image)
-E_WFILES   equ 20               ; files open for writing on a --rw drive
+E_WFILES   equ 20               ; (M7: files open for writing on a --rw
+                                ; drive refused a change; since M8 they
+                                ; do not: a floppy's do not)
 E_FLUSH    equ 21               ; DOS's buffers could not be written to it
 E_DOSVER   equ 22               ; --rw: not a DOS version VFD has tested
 E_DRIVER   equ 23               ; --rw: the host not on IO.SYS's driver
@@ -326,8 +331,10 @@ sizes:    db ' 160K', ' 180K', ' 320K', ' 360K', ' 720K', ' 1.2M', '1.44M', '2.8
 ;         dropped.  AL=0, or 1 not a VFD drive.  Also from an interrupt.
 ;   AL=3  query: BL = a VFD drive.  AL=0, or 1 not a VFD drive; AH bit 0
 ;         an insertion pending for it, bit 1 an image in it, bit 2 an
-;         insertion going in now (any drive), bit 3 the driver busy;
-;         BH = why its last insertion was refused (E_, 0 none); CX = the
+;         insertion going in now (any drive), bit 3 the driver busy,
+;         bit 4 files were open on it for writing when its last
+;         insertion took its image out (M8: not a refusal, as with a
+;         floppy); BH = why its last insertion was refused (E_, 0 none); CX = the
 ;         insertions carried out so far (any drive).
 ;   AL=4  stacks: AL=0; BX, CX, DX = the bytes of the driver's, the safe
 ;         point's and the chooser's stacks never used so far (for the
@@ -384,7 +391,10 @@ int2f:  pushf
 .q2:    cmp byte [es:drvbusy], 0
         je .q3
         or ah, 8
-.q3:    mov bh, [es:di + S.reason]
+.q3:    cmp byte [es:di + S.openwr], 0
+        je .q4
+        or ah, 10h
+.q4:    mov bh, [es:di + S.reason]
         mov cx, [es:inserts]
         mov al, 0
         jmp .ret
@@ -1497,6 +1507,7 @@ insert:
         push cs
         pop es
         mov byte [bp + S.stamperr], 0
+        mov byte [bp + S.openwr], 0
         mov di, bp
         call cancel
         call retry_leaks
@@ -1505,16 +1516,17 @@ insert:
 .kept:  mov [bp + S.reason], al         ; the drive keeps its image
         jmp .count
 .clean: cmp byte [bp + S.rw], 0          ; a --rw drive's image, before it
-        je .out                         ; comes out: no file open on it
-        cmp byte [bp + S.mounted], 0    ; to write (its writes would land
-        je .out                         ; on the next disk), and DOS's
-        lea ax, [bp + S.dpb]            ; buffers for it written to it,
-        mov dx, cs                      ; or it stays in (E_WFILES,
-        mov byte [fowr], 1              ; E_FLUSH)
-        call files_open
-        mov byte [fowr], 0
-        mov al, E_WFILES
-        jc .kept
+        je .out                         ; comes out: DOS's buffers for it
+        cmp byte [bp + S.mounted], 0    ; written to it, or it stays in
+        je .out                         ; (E_FLUSH).  Files open on it to
+        lea ax, [bp + S.dpb]            ; write do not stop it, as they do
+        mov dx, cs                      ; not stop a floppy's change (an
+        mov byte [fowr], 1              ; installer may hold one open while
+        call files_open                 ; it asks for the next disk); STATUS
+        mov byte [fowr], 0              ; says they were open
+        jnc .noopen
+        mov byte [bp + S.openwr], 1
+.noopen:
         mov byte [rcrit], 0
         mov ah, 0Dh
         int 21h
@@ -3552,10 +3564,9 @@ cmd_mount:
 
         ; a drive VFD serves: change the image in it
 .same:  mov [rslot], bx
-        call wfiles                     ; --rw: no file open on the old
-        jnc .nowf                       ; image to write
-        mov dx, m_wfiles2
-        jmp fail_close
+        call wfiles                     ; --rw: files open on the old image
+        jnc .nowf                       ; to write: said, not refused (a
+        call wfiles_line                ; floppy's change is not)
 .nowf:  mov es, [rseg]
         call release_leaks              ; handles kept from before first:
         jnc .noleak                     ; none may pile up
@@ -4617,10 +4628,9 @@ cmd_eject:
         jc .notours
         mov [rslot], bx
         call guard
-        call wfiles                     ; --rw: no file open on it to write
-        jnc .flush
-        mov dx, m_wfiles
-        jmp fail_drive
+        call wfiles                     ; --rw: files open on it to write:
+        jnc .flush                      ; said, not refused
+        call wfiles_line
 .flush: mov ah, 0Dh
         int 21h
         cmp byte [criterr], 0           ; DOS's buffers may not be written:
@@ -4716,9 +4726,24 @@ keep_res:
         stc
 .r:     ret
 
+; wfiles_line: "vfd: A: changed its disk with files open for writing on
+; it" ([drive]); registers but BX, SI kept
+wfiles_line:
+        push ax
+        mov si, m_prefix
+        call puts
+        mov al, [drive]
+        call putdrive
+        mov si, m_wfopen
+        call puts
+        pop ax
+        ret
+
 ; wfiles: CF if the resident copy's (rseg) slot rslot is a --rw drive
-; with an image, and a file is open on it to write: its writes would go
-; to whatever disk is in the drive next (M7).  ES = rseg after.
+; with an image, and a file is open on it to write: as with a floppy,
+; its writes would go to whatever disk is in the drive next, and DOS
+; updates its directory entry at the close only if the entry there has
+; its name (MS-DOS 4's DOS_CLOSE, MetaCompare).  ES = rseg after.
 wfiles: mov es, [rseg]
         mov bx, [rslot]
         cmp byte [es:bx + S.rw], 0
@@ -4900,7 +4925,13 @@ cmd_insert:
 ; gave up (DOS error N)", if the last insertion into stg's drive took
 ; out an image whose date and time DOS would not set
 outdate_line:
-        mov al, [stg + S.stamperr]
+        cmp byte [stg + S.openwr], 0    ; "A: changed its disk with files
+        je .date                        ; open for writing on it"
+        mov al, [drive]
+        call putdrive
+        mov si, m_wfopen
+        call puts
+.date:  mov al, [stg + S.stamperr]
         test al, al
         jz .r
         mov al, [drive]
@@ -5610,7 +5641,6 @@ m_readimg: db 'cannot read', 0
 m_differ:  db 'reading its sectors directly does not give the file', 0
 m_critins: db 'a disk error while it was checked', 0
 m_cleanup: db 'DOS would still not close an image VFD is done with', 0
-m_wfiles:  db 'files are open for writing on', 0
 m_wfiles2: db 'files are open for writing on the drive', 0
 m_flush:   db "DOS's buffers could not be written to the disk in the drive", 0
 m_rwdos:   db 'read-write mounts need a DOS version VFD has been tested on (4.00)', 0
@@ -5620,6 +5650,7 @@ m_xlink:   db 'another file or directory on its disk shares its clusters (cross-
 m_volchk:  db 'cannot check that no other file shares its clusters: the directories of its disk are damaged or nested too deep', 0
 m_keptc:   db ' kept its disk: ', 0
 m_nodate:  db 'could not set the date and time of', 0
+m_wfopen:  db ' changed its disk with files open for writing on it', 13, 10, 0
 m_outdate: db ' could not set the date and time of the image it last gave up (DOS error ', 0
 errmsgs:   dw m_nosft, m_notlocal, m_selfhost, m_onvfd, m_secsize
            dw m_noshare, m_noprobe, m_noopen

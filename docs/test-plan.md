@@ -405,12 +405,14 @@ sectors if MOUNT did not drop them:
     `echo >`; DIR and copies back read what was written; INT 26h
     (WRSECS) writes 3 sectors;
   - persistence across a swap to W2 and back, and EJECT and MOUNT;
-  - DIRTY: a disk change asked for with a file open to write is
-    refused (reason 14h), the image kept; with the file closed and
-    renamed, and its entry renamed again in DOS's buffer of the
-    directory, marked dirty and not written (MS-DOS 4 writes its
-    buffers at a close and a rename, so DIRTY leaves one dirty
-    itself), it goes ahead;
+  - DIRTY: with a file open to write, disk changes to W2 and back to
+    W1 go ahead (M8, as on a floppy), VFD's query saying files were
+    open; the file closed with W1 back in gets its size in W1, and W2
+    nothing; with the file renamed, and its entry renamed again in
+    DOS's buffer of the directory, marked dirty and not written
+    (MS-DOS 4 writes its buffers at a close and a rename, so DIRTY
+    leaves one dirty itself), a change goes ahead and the entry is in
+    W1;
   - INT 26h writes 64 sectors across FRAG.IMG's extents; INT 25h
     reads them back;
   - WFAIL: every host disk write failing (INT 13h AH=03h): the
@@ -482,7 +484,8 @@ sectors if MOUNT did not drop them:
 
 Each safeguard was checked against a mutant, a VFD with it taken out,
 which these boots fail: no check for files open to write before a
-change (DIRTY's first change goes ahead); no flush before it (the
+change (DIRTY's first change goes ahead: since M8 it does, by design,
+and the check only reports); no flush before it (the
 renamed entry is not in W1, W2 does not go in); no check of the host's
 driver before a write (DRVSTUB's layer gets the write); no date stamp;
 the write's command left in place after a write (the checks' reads of
