@@ -15,9 +15,9 @@ cannot be meaningfully tested on it.
 | GR-DOS, QEMU, two floppies | Same, with two | Refusing both; an explicit replace option | Yes (M3 on) |
 | **GR-DOS on DOSBox-X's emulated 8086** (the same hard disk booted with `boot c:`, `cputype=8086`, ended by `-time-limit`) | Real DOS on an 8086-only CPU | Proves no 186+ instruction slips in. NASM's `cpu 8086` also enforces this when assembling. Its BIOS reports a floppy drive, so D: is used | Yes (M2 on) |
 | GR-DOS, QEMU, a second hard disk | D: as a FAT12 disk, or as a FAT16 disk above 32 MB | The host filesystems VFD supports | Yes (M2 on) |
-| MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | By hand, "as feasible" |
+| MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | `tests/otherdos.sh`, outside CI (M8): the read-only core passes on both |
 | Host unit tests | C (or a NASM-on-Linux harness) for pure logic | Edge cases that are slow to boot | Not needed so far: the logic stayed in assembly, and the boots are fast (the whole suite takes about two minutes). The request-to-extent mapping is tested in DOS instead, by reading every sector through INT 25h in runs that start and end everywhere |
-| **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8 |
+| **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8, by hand: `docs/hardware.md` |
 | XT / V20, physical | 83-key keyboard | Hotkey fallback, speed | M8 |
 
 Every QEMU test boots, runs one batch file of steps, then powers off
@@ -519,14 +519,38 @@ caches and disk managers are evaluated on hardware); a freely
 redistributable INT 13h cache (none chosen yet); MS-DOS 3.30 and 5.00
 (S1 lists 4.00 only); power loss.
 
-### M8: installers and hardware
+### M8: installers, other DOSes and hardware
 
-- A Sierra multi-disk installer (licensed media, by hand) on nanite with
-  virtual A: and hotkey swaps.
-- Silpheed's installer against disposable writable working copies:
-  `RESOURCE.CFG` written on disk 1, the disk 2 `PAUSE` answered with the
-  chooser, the installed files identical to a real-floppy install; and
-  the "3½ floppy" play mode traced with VFDTRACE.
-- Memory footprint (MEM) and read throughput recorded; an XT/V20 run
-  where possible.
-- The VFDTRACE results from M2 confirmed on nanite.
+Outside CI (licensed media, given by path; never in this repository):
+
+- **`tests/silpheed.sh DISK1 DISK2`**: Silpheed's original installer,
+  two QEMU boots of GR-DOS with keys typed as a person would: from a
+  real (emulated) floppy drive, the disks changed through QEMU's
+  monitor; and from VFD's `--rw` A: on a directory of working copies,
+  the chooser answering "insert Disk 2". `C:\SIERRA` the same after
+  both, `RESOURCE.CFG` the same, disk 1 changed only in its directory
+  sector and data, disk 2 not at all, `fsck.fat` finding nothing new.
+  M7's VFD fails it (the change refused while INSTALL.EXE holds
+  `RESOURCE.CFG` open: the batch asks for disk 2 forever).
+- **`tests/otherdos.sh 330|500 DISK DISK`**: MS-DOS 3.30 (C: made with
+  its FORMAT /S: its SYS writes no boot sector) and 5.00 (its SYS,
+  SHARE, MEM and CHKDSK expanded by `tests/szdd.py`), booted from C:
+  with no floppy drive: MOUNT on A: and B:, DIR and COPY, an insertion,
+  the chooser at a PAUSE, EJECT, STATUS, `--rw` refused (S1), UNLOAD
+  leaving DOS's drive tables (DOSDUMP) as they were; MS-DOS 5.00's MEM
+  shows VFD's 14,000 bytes; the images unchanged.
+
+In CI, added in M8 (`tests/grdos.sh`):
+
+- **Files open for writing at a change** (rw, rwconf): DIRTY's change
+  to W2 and back to W1 with its file open goes on, VFD's query saying
+  files were open; the close with W1 back in gives the file its size;
+  HOLD X holding a file open to write: INSERT, MOUNT and EJECT go on
+  and say so.
+
+On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where
+there is one): SHARE, the phantom A: (Q1), DIR, COPY and FC, the
+images' extents on CF, VFD's size, VFDBENCH's rates, the chooser and
+the lock lights, the XT's hotkey, a graphics program, Silpheed's
+install and its "3½ floppy" play mode traced with VFDTRACE, a Sierra
+multi-disk installer, disk caches.

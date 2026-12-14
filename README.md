@@ -6,16 +6,18 @@ floppy image files on a hard disk or CF card served as a real `A:` or
 drive while a program (an installer asking for disk 2) keeps running.
 The plan is [issue #1](https://github.com/gr-dos/vfd16/issues/1).
 
-**Status: M7, read-write.** `VFD.COM` serves raw floppy images
+**Status: M8, installers and other DOSes; hardware pending.** `VFD.COM` serves raw floppy images
 as up to two drives, `A:` and `B:` included, read-only or (with
 `--rw`) writable in place, protects each image on the host while it is
 mounted, lists a directory of images and lets you change disks from a
 chooser that a configurable hotkey pops up over a running text-mode
 program, leaving its screen, cursor, page and keyboard state as they
 were (the disk change checked, at a safe point, seen by DOS as a disk
-change), and unloads, leaving DOS's drives as they were. Installers and
-real-hardware testing are milestone M8, so it is not yet the tool the
-issue asks for:
+change), and unloads, leaving DOS's drives as they were. Silpheed's
+original installer runs from it to the end, its disk 2 chosen with the
+hotkey, and it works on MS-DOS 3.30 and 5.00 as well as 4.00 (writable
+mounts on 4.00 only). What remains of M8 is real hardware
+([`docs/hardware.md`](docs/hardware.md)):
 
 - [`docs/design.md`](docs/design.md): the design decision record. It
   covers the architectures compared, the one chosen and why, drive
@@ -27,6 +29,8 @@ issue asks for:
   estimate for the MVP.
 - [`docs/test-plan.md`](docs/test-plan.md): how each milestone is
   tested.
+- [`docs/hardware.md`](docs/hardware.md): the steps for real machines
+  (nanite, an XT), and their results.
 
 ## VFD.COM
 
@@ -207,7 +211,7 @@ goes to standard output.
 Everything is built and tested on Linux with GNU make, as in
 [hello16](https://github.com/gr-dos/hello16):
 
-    make         # vfd.com and build/vfdtrace.com, with NASM
+    make         # vfd.com, build/vfdtrace.com and build/vfdbench.com
     make test    # tests/grdos.sh: VFD on GR-DOS, in QEMU and DOSBox-X
     make clean
 
@@ -323,9 +327,19 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
 - `Makefile`: build and test
 - `VERSION`: the version, compiled in
 - `tests/grdos.sh`: the tests, on GR-DOS in QEMU
+- `tests/harness.sh`: what the test scripts share (the GR-DOS release,
+  the checks, the disks, the boots)
+- `tests/silpheed.sh`: Silpheed's installer on VFD against a floppy's,
+  by hand (`tests/silpheed.sh DISK1.IMG DISK2.IMG`: licensed disks, not
+  in this repository)
+- `tests/otherdos.sh`: VFD on MS-DOS 3.30 and 5.00, by hand
+  (`tests/otherdos.sh 330 DISK01.IMG DISK02.IMG`, or `500` with 5.00's
+  setup disks 1 and 3); `tests/szdd.py` expands 5.00's compressed files
 - `tools/vfdtrace.asm`: `VFDTRACE.COM`, which shows how a program
   reaches the floppy (DOS, or the BIOS directly): run an installer with
   it, then `VFDTRACE DUMP`
+- `tools/vfdbench.asm`: `VFDBENCH.COM`, which times reading a whole
+  drive (`VFDBENCH A: 5`)
 - `tests/wrtest.asm`: test helper that tries to write with critical
   errors failed
 - `tests/hold.asm`, `tests/hostop.asm`: test helpers that hold a file
@@ -353,7 +367,12 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   keyboard intercept or a directory search fail
 - `tests/keys.py`: test helper that types at QEMU and reads its screen
 - `tests/vfdx.asm`: test helper that drives VFD's INT 2Fh calls and its
-  safe point directly
+  safe point directly, and makes a request of VFD's driver from inside
+  one
+- `tests/dirty.asm`, `tests/wrsecs.asm`, `tests/wfail.asm`,
+  `tests/drvstub.asm`, `tests/wbcache.asm`, `tests/pwrite.asm`,
+  `tests/stacks.asm`, `tests/xlink.py`, `tests/pwplan.py`: M7's test
+  helpers for writable mounts (see each file's header)
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan

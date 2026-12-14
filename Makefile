@@ -1,6 +1,6 @@
-# Build VFD.COM, the vfd16 M1 feasibility prototype, and VFDTRACE.COM,
-# its investigation tool, with NASM.
-#   make          builds vfd.com and build/vfdtrace.com
+# Build VFD.COM and its tools, VFDTRACE.COM (how a program reaches the
+# floppy) and VFDBENCH.COM (how fast a drive reads), with NASM.
+#   make          builds vfd.com, build/vfdtrace.com, build/vfdbench.com
 #   make test     tests them on GR-DOS in QEMU (tests/grdos.sh)
 #   make clean
 
@@ -15,12 +15,14 @@ HELPERS = build/mbr.bin build/wrtest.com build/hold.com build/hostop.com \
           build/drvstub.com build/wbcache.com build/pwrite.com \
           build/stacks.com
 
-all: vfd.com build/vfdtrace.com
+TOOLS = build/vfdtrace.com build/vfdbench.com
+
+all: vfd.com $(TOOLS)
 
 vfd.com: vfd.asm VERSION
 	$(NASM) -f bin '-DVERSION="$(VERSION)"' -o $@ vfd.asm
 
-build/vfdtrace.com: tools/vfdtrace.asm
+build/vfdtrace.com build/vfdbench.com: build/%.com: tools/%.asm
 	@mkdir -p build
 	$(NASM) -f bin -o $@ $<
 
@@ -32,10 +34,10 @@ build/%.com: tests/%.asm
 	@mkdir -p build
 	$(NASM) -f bin -o $@ $<
 
-test: vfd.com build/vfdtrace.com $(HELPERS)
+test: vfd.com $(TOOLS) $(HELPERS)
 	sh tests/grdos.sh $(CURDIR)/vfd.com $(CURDIR)/build
 
 clean:
-	rm -f vfd.com build/vfdtrace.com $(HELPERS)
+	rm -f vfd.com $(TOOLS) $(HELPERS)
 
 .PHONY: all test clean
