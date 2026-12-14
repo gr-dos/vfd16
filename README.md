@@ -108,11 +108,18 @@ mid-write.
 Before a writable drive's disk changes (the chooser, `INSERT`,
 `MOUNT`, `EJECT`, `UNLOAD`), VFD has DOS write what it still holds for
 the drive to the image in it, so that nothing meant for one disk lands
-on the next. As with a floppy, a file left open on the drive to write
-does not stop the change (some installers keep one open while they ask
-for the next disk); VFD says so ("A: changed its disk with files open
-for writing on it"), and DOS updates the file's directory entry at the
-close only on a disk that has it. A written image gets the date and
+on the next. A file left open on the drive to write makes VFD ask
+first: a program writing through it after the change would write to
+the next disk, which can damage its image. Some installers keep one
+open while they ask for the next disk, harmlessly (DOS updates the
+file's directory entry at the close only on a disk that has it), and
+a floppy's change would go on, so the change is yours to allow: the
+chooser asks "Change the disk anyway?" (Y yes; N, Esc or Enter no,
+back to the list), and `MOUNT`, `INSERT` and `EJECT` ask "(y/N)" on
+their standard input, or go on without asking with `--force`. A change
+made with such files open is reported ("A: changed its disk with files
+open for writing on it"); one not allowed leaves the disk in the
+drive. A written image gets the date and
 time it was taken out; if DOS will not set them, the change still
 happens (what was written is on the disk), and VFD says so: `EJECT`,
 `MOUNT` and `UNLOAD` with status 2, `INSERT` and `STATUS` for a change

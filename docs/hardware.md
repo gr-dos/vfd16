@@ -74,7 +74,9 @@ The same as `tests/silpheed.sh`, by hand:
 1. `VFD MOUNT A: C:\VFD\SILPH --rw`. `A:` `INSTALL`. EGA (or the
    machine's adapter), its sound, no joystick, HARD DISK, `C`, Enter.
 2. At "Please insert the disk labeled "Disk 2"": Ctrl+Alt+F12, Down,
-   Enter, then any key. The install goes on to "To run SILPHEED".
+   Enter. The chooser asks "Change the disk anyway?" (files are open
+   for writing on disk 1): Y. Then any key. The install goes on to "To
+   run SILPHEED".
 3. `VFD`: it says "A: changed its disk with files open for writing on
    it" (INSTALL.EXE keeps RESOURCE.CFG open: design.md, "Writable
    media", item 1). `VFD UNLOAD`.

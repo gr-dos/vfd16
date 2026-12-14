@@ -2117,6 +2117,12 @@ for f in W1 W2 WF NW RO; do
     mcopy -m -i "$rb" "$(echo $f | tr A-Z a-z).img" "::RW/$f.IMG" || exit 2
 done
 mattrib -i "$rb" +r ::RW/RO.IMG || exit 2
+# answers to VFD's question (rwconf)
+printf 'y\r\n' > yes.txt
+printf 'n\r\n' > no.txt
+: > empty.txt
+mcopy -i "$rb" yes.txt ::RW/YES.TXT && mcopy -i "$rb" no.txt ::RW/NO.TXT &&
+mcopy -i "$rb" empty.txt ::RW/EMPTY.TXT || exit 2
 mcopy -m -i "$rb" d1.img ::RWD/D1.IMG && mcopy -m -i "$rb" d2.img ::RWD/D2.IMG &&
 mcopy -i "$rb" n1.dat ::RW/SRC/N1.DAT && mcopy -i "$rb" n2.dat ::RW/SRC/N2.DAT &&
 mcopy -i "$rb" secs.bin ::RW/SRC/SECS.BIN && mcopy -i "$rb" frag.bin ::RW/SRC/FRAG.BIN || exit 2
@@ -2129,8 +2135,9 @@ rwimg() { rm -f got.img; mcopy -n -i "$1/hd.img@@$HD_OFFSET" "::RW/$2.IMG" got.i
 # The rw boot: refusals; DOS writes (create, copy, delete, rename,
 # directory) and INT 26h on a --rw W1; host access to it refused
 # (S4); a swap to W2 and back, EJECT and MOUNT again; DIRTY's disk
-# changes with a file open to write (to W2 and back to W1: they go on,
-# as a floppy's do, DOS's buffers written to W1 first; the file closed
+# changes with a file open to write (refused with no yes, a stale one,
+# one replaced, one reused; with a yes, to W2 and back to W1: they go
+# on, as a floppy's do, DOS's buffers written to W1 first; the file closed
 # with W1 back in gets its size there, and W2 nothing), then with a
 # buffer of W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3
 # (it goes to W1, not W2); INT 26h across FRAG.IMG's extents; the
@@ -2245,8 +2252,12 @@ check "rw: N1.DAT kept across a swap" cmp -s OUT/N1AGAIN.DAT ../n1.dat
 rc 21 0
 says 23 "N1       DAT     30000"
 says 23 "HELLO    TXT"
-says 24 "open: reason 00 pending 0 files 1"
+says 24 "open: reason 14 pending 0 files 0"
+says 24 "stale: reason 14 pending 0 files 0"
+says 24 "replaced: reason 14 pending 0 files 0"
+says 24 "yes: reason 00 pending 0 files 1"
 says 24 "back: reason 00 pending 0 files 1"
+says 24 "reuse: reason 14 pending 0 files 0"
 says 24 "marked 01"
 says 24 "dirty 01"
 says 24 "closed: reason 00 pending 0 files 0"
@@ -2393,8 +2404,9 @@ cd ..
 # opens it (an on-access scanner), leaving a sector of it in DOS's
 # buffers; a read-only drive's insertion keeps that buffer (BUFS sees
 # it), a --rw drive's drops it after its checks.  Files open for
-# writing (HOLD X): an insertion, MOUNT and EJECT go on, as a floppy's
-# change would, and say so.  Then, with VFD's writes failing (DRVSTUB
+# writing (HOLD X): INSERT, MOUNT and EJECT ask, with their answer on
+# standard input (n, an empty file: refused; y: they go on, and say
+# so), and EJECT --force does not.  Then, with VFD's writes failing (DRVSTUB
 # over C:), each in RUNDIRTY, with a file open to write on A: and a
 # buffer of A:'s dirty in DOS: an insertion, MOUNT and EJECT are
 # refused (DOS's buffers cannot be written to W2), W2 stays in A:, and
@@ -2476,12 +2488,21 @@ vfd unload >c:\o44.txt
 call rc 44
 vfd mount a: c:\rw\w2.img --rw >c:\o45.txt
 hold X a:\stamp1.txt >c:\o46.txt
-vfd insert a: c:\rw\nw.img >c:\o47.txt
+vfd insert a: c:\rw\nw.img <c:\rw\no.txt >c:\o47.txt
 call rc 47
 vfd >c:\o48.txt
-vfd mount a: c:\rw\w2.img --rw >c:\o49.txt
+vfd insert a: c:\rw\nw.img <c:\rw\empty.txt >c:\o62.txt
+call rc 62
+vfd insert a: c:\rw\nw.img <c:\rw\yes.txt >c:\o63.txt
+call rc 63
+vfd >c:\o64.txt
+vfd mount a: c:\rw\w2.img --rw <c:\rw\no.txt >c:\o49.txt
 call rc 49
-vfd eject a: >c:\o50.txt
+vfd mount a: c:\rw\w2.img --rw <c:\rw\yes.txt >c:\o65.txt
+call rc 65
+vfd eject a: <c:\rw\no.txt >c:\o66.txt
+call rc 66
+vfd eject a: --force >c:\o50.txt
 call rc 50
 vfd mount a: c:\rw\w2.img --rw >c:\o51.txt
 call rc 51
@@ -2489,11 +2510,11 @@ echo one>a:\dirty1.txt
 echo two>a:\dirty2.txt
 echo three>a:\dirty3.txt
 drvstub on c: >c:\o53.txt
-rundirty a:\dirty1.txt vfd insert a: c:\rw\nw.img >c:\o54.txt
+rundirty a:\dirty1.txt vfd insert a: c:\rw\nw.img --force >c:\o54.txt
 ask a: >c:\o55.txt
 vfd >c:\o56.txt
-rundirty a:\dirty2.txt vfd mount a: c:\rw\nw.img >c:\o57.txt
-rundirty a:\dirty3.txt vfd eject a: >c:\o58.txt
+rundirty a:\dirty2.txt vfd mount a: c:\rw\nw.img --force >c:\o57.txt
+rundirty a:\dirty3.txt vfd eject a: --force >c:\o58.txt
 vfd >c:\o59.txt
 ask a: >c:\o60.txt
 drvstub off c: >c:\o61.txt
@@ -2556,19 +2577,40 @@ says 41 "A: is C:\\RW\\W1.IMG"
 says 42 "buffers for C: 0"
 says 43 "A: is C:\\RW\\W1.IMG"
 rc 44 0
-# M8: files open for writing do not stop a change, as on a floppy;
-# VFD says they were open
+# Files open for writing (HOLD X): a change only with a yes, or --force
 says 46 "held"
-rc 47 0
-says 47 "A: is C:\\RW\\NW.IMG"
-says 47 "A: changed its disk with files open for writing on it"
-says 48 "A: changed its disk with files open for writing on it"
-rc 49 0
-says 49 "vfd: A: changed its disk with files open for writing on it"
-says 49 "A: is C:\\RW\\W2.IMG"
+q="Change the disk anyway (y/N)?"
+wf="vfd: files are open for writing on the drive"
+cw="A: changed its disk with files open for writing on it"
+rc 47 2
+says 47 "vfd: files are open for writing on A:."
+says 47 "$q"
+says 47 "$wf"
+says 48 "A: is C:\\RW\\W2.IMG"
+rc 62 2
+says 62 "$q"
+says 62 "$wf"
+rc 63 0
+says 63 "$q"
+says 63 "A: is C:\\RW\\NW.IMG"
+says 63 "$cw"
+says 64 "A: is C:\\RW\\NW.IMG"
+says 64 "$cw"
+rc 49 2
+says 49 "$q"
+says 49 "$wf"
+rc 65 0
+says 65 "vfd: $cw"
+says 65 "A: is C:\\RW\\W2.IMG"
+rc 66 2
+says 66 "$wf"
 rc 50 0
-says 50 "vfd: A: changed its disk with files open for writing on it"
+lacks 50 "$q"
+says 50 "vfd: $cw"
 says 50 "A: ejected"
+for k in 47 48 62 49 66; do
+    lacks $k "changed its disk"
+done
 rc 51 0
 says 53 "stub on"
 for k in 54 57 58; do
@@ -2706,7 +2748,8 @@ cd ..
 
 # The rwboot boot: the rw boot's disk booted again.  W1 has what was
 # written to it.  B: --rw on RWD: the chooser says read-write, and D2,
-# chosen, takes a file; D1 stays as it was.
+# chosen, takes a file; D1 stays as it was.  Then, HOLD X keeping a
+# file open to write on B:, the chooser asks before each change.
 mkdir -p rwboot
 cat > rwboot/steps.txt <<'EOS'
 vfd mount a: c:\rw\w1.img --rw >c:\o1.txt
@@ -2721,6 +2764,19 @@ vfd >c:\o7.txt
 stacks >c:\o9.txt
 vfd unload >c:\o8.txt
 call rc 8
+vfd mount b: c:\rwd --rw >c:\o10.txt
+call rc 10
+vfd insert b: c:\rwd\d2.img >c:\o11.txt
+echo held>b:\held.txt
+hold X b:\held.txt >c:\o12.txt
+fg wait r2 >c:\o13.txt
+vfd >c:\o14.txt
+fg wait r3 >c:\o15.txt
+vfd >c:\o16.txt
+fg wait r4 >c:\o17.txt
+vfd >c:\o18.txt
+vfd unload >c:\o19.txt
+call rc 19
 EOS
 cat > rwboot/keys.txt <<'EOS'
 wait r1
@@ -2728,6 +2784,45 @@ key ctrl-alt-f12
 until VFD B:
 screen s1
 key down ret
+gone VFD B:
+key x
+wait r2
+key ctrl-alt-f12
+until VFD B:
+key up ret
+until Change the disk anyway?
+screen s2
+key esc
+gone Change the disk anyway?
+screen s2b
+key ret
+until Change the disk anyway?
+key n
+gone Change the disk anyway?
+key ret
+until Change the disk anyway?
+key ret
+gone Change the disk anyway?
+key esc
+gone VFD B:
+key x
+wait r3
+key ctrl-alt-f12
+until VFD B:
+key up ret
+until Change the disk anyway?
+key y
+gone VFD B:
+key x
+wait r4
+key ctrl-alt-f12
+until VFD B:
+key down ret
+until Change the disk anyway?
+screen s4
+key esc
+gone Change the disk anyway?
+key esc
 gone VFD B:
 key x
 EOS
@@ -2747,6 +2842,27 @@ stk=$(tr -d '\r' < O9.TXT)
 check "rwboot: VFD's stacks kept room, the chooser's too ($stk)" \
     sh -c "echo '$stk' | awk '/^stacks/ { exit !(\$3 >= 128 && \$5 >= 128 && \$7 >= 128 && \$7 < 512) } END { exit NR == 0 }'"
 rc 8 0
+# A file open for writing on B: (HOLD X): the chooser asks before a
+# change; Esc, N and Enter say no, back to the list; Y yes; the next
+# change asks again.  UNLOAD still refuses.
+rc 10 0
+says 11 "B: is C:\\RWD\\D2.IMG"
+says 12 "held"
+check "rwboot: no question at a change with no file open" sh -c "! grep -q 'anyway' s1"
+check "rwboot: the chooser asks, files open" \
+    sh -c "grep -q 'Files are open for writing on' s2 && grep -q 'Change the disk anyway?' s2 && grep -q 'Y yes      N, Esc, Enter no' s2"
+check "rwboot: Esc, back to the list" sh -c "grep -q 'VFD B:' s2b && ! grep -q 'anyway' s2b"
+for k in 13 15 17; do
+    says $k "key 2D"
+    says $k "screen kept"
+done
+says 14 "B: is C:\\RWD\\D2.IMG"
+lacks 14 "changed its disk"
+says 16 "B: is C:\\RWD\\D1.IMG"
+says 16 "B: changed its disk with files open for writing on it"
+check "rwboot: the next change asks again" grep -q 'Change the disk anyway?' s4
+says 18 "B: is C:\\RWD\\D1.IMG"
+rc 19 2
 rm -f got.img
 mcopy -n -i "hd.img@@$HD_OFFSET" ::RWD/D2.IMG got.img
 rm -f n2got.dat

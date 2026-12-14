@@ -405,9 +405,13 @@ sectors if MOUNT did not drop them:
     `echo >`; DIR and copies back read what was written; INT 26h
     (WRSECS) writes 3 sectors;
   - persistence across a swap to W2 and back, and EJECT and MOUNT;
-  - DIRTY: with a file open to write, disk changes to W2 and back to
-    W1 go ahead (M8, as on a floppy), VFD's query saying files were
-    open; the file closed with W1 back in gets its size in W1, and W2
+  - DIRTY: with a file open to write, a change asked for with no yes
+    (INT 2Fh AL=1) is refused, and so is one with a yes for a
+    generation not the drive's, or replaced by a request with none
+    before the safe point; with a yes for the drive's generation (AL=5)
+    the changes to W2 and back to W1 go ahead (as on a floppy), VFD's
+    query saying files were open; the yes for the change back is
+    refused once it is made; the file closed with W1 back in gets its size in W1, and W2
     nothing; with the file renamed, and its entry renamed again in
     DOS's buffer of the directory, marked dirty and not written
     (MS-DOS 4 writes its buffers at a close and a rename, so DIRTY
@@ -542,13 +546,19 @@ Outside CI (licensed media, given by path; never in this repository):
 
 In CI, added in M8 (`tests/grdos.sh`):
 
-- **Files open for writing at a change** (rw, rwconf): DIRTY's change
-  to W2 and back to W1 with its file open goes on, VFD's query saying
-  files were open; the close with W1 back in gives the file its size;
-  HOLD X holding a file open to write: INSERT, MOUNT and EJECT go on
-  and say so. With VFD's writes failing (DRVSTUB), each run by
-  RUNDIRTY (a file open to write on A:, a buffer of A:'s dirty in DOS):
-  INSERT, MOUNT and EJECT are refused, W2 stays in A:, and nothing
+- **Files open for writing at a change** (rw, rwconf, rwboot; the
+  review's F1): DIRTY's requests through INT 2Fh, above. HOLD X
+  holding a file open to write: INSERT, MOUNT and EJECT ask "Change
+  the disk anyway (y/N)?"; "n", an empty file and none on standard
+  input refuse (status 2, W2 still in A:, nothing said changed); "y"
+  goes on, and says so; EJECT `--force` does not ask. The chooser, B:
+  --rw on RWD: asks over the list; Esc, N and Enter go back to it, the
+  disk unchanged; Y changes it, STATUS saying files were open; the
+  next change asks again; a change with no file open (the first) is
+  not asked; UNLOAD is refused. Silpheed's install answers Y
+  (`tests/silpheed.sh`). With VFD's writes failing (DRVSTUB), each run by
+  RUNDIRTY (a file open to write on A:, a buffer of A:'s dirty in DOS),
+  with `--force`: INSERT, MOUNT and EJECT are refused, W2 stays in A:, and nothing
   (they, STATUS, the query through ASK) says the disk changed.
 
 On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where

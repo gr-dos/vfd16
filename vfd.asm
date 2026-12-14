@@ -137,7 +137,13 @@ struc S
 .order:     resb 1              ; 0: free; else 1, 2: the order attached
 .oldnumio:  resb 1              ; the number of block drives before
 .setnumio:  resb 1              ; and after attaching
-            resb 1
+.force:     resb 1              ; 1: the pending insertion may take out
+                                ; an image with files open on it to
+                                ; write, if .fgen is still .gen (INT
+                                ; 2Fh AL=5: the user said yes to it)
+.gen:       resw 1              ; counted up at every change of the
+                                ; image in the drive (or out of it)
+.fgen:      resw 1              ; the .gen the user said yes for
 .olddpb:    resd 1              ; the DPB ours replaced in the chain, or 0
 .oldlink:   resd 1              ; the link in the chain pointing at ours
 .oldcds:    resb 58h            ; DOS's CDS entry for the drive
@@ -166,9 +172,10 @@ E_DIFFER   equ 17
 E_CRIT     equ 18
 E_CLEANUP  equ 19               ; an image VFD is done with will still not close
                                 ; (from here on, the drive keeps its image)
-E_WFILES   equ 20               ; (M7: files open for writing on a --rw
-                                ; drive refused a change; since M8 they
-                                ; do not: a floppy's do not)
+E_WFILES   equ 20               ; files open for writing on a --rw drive,
+                                ; and the user did not say yes to the
+                                ; change (INT 2Fh AL=5; MOUNT, INSERT,
+                                ; EJECT ask, or take --force)
 E_FLUSH    equ 21               ; DOS's buffers could not be written to it
 E_DOSVER   equ 22               ; --rw: not a DOS version VFD has tested
 E_DRIVER   equ 23               ; --rw: the host not on IO.SYS's driver
@@ -233,6 +240,11 @@ sfsize:   dw 0                  ; an SFT entry's size (DOS 3, 4: check_dos)
 tdpb:     dd 0                  ; files_open's DPB
 fowr:     db 0                  ; files_open: 1, only those open to write
 owr:      db 0                  ; insert: files open on the drive to write
+iforce:   db 0                  ; insert: the slot's .force and .fgen,
+ifgen:    dw 0                  ; as the request came
+rlol:     dd 0                  ; DOS's list of lists (check_dos), for
+                                ; files_open from the chooser, which
+                                ; may not call DOS
 savess:   dw 0
 savesp:   dw 0
 rd_sec:   dw 0
@@ -327,7 +339,10 @@ sizes:    db ' 160K', ' 180K', ' 320K', ' 360K', ' 720K', ' 1.2M', '1.44M', '2.8
 ;         int21).  One at a time: asked again for the same drive before
 ;         then, the later image wins.  AL=0 recorded, 1 not a VFD drive,
 ;         2 name too long, 3 busy (another drive's insertion pending, or
-;         one going in now).
+;         one going in now).  On a --rw drive with files open on it to
+;         write, the insertion is refused at the safe point (E_WFILES):
+;         a program writing through them after the change would write
+;         to the next disk, which can damage its image.
 ;   AL=2  cancel: BL = a VFD drive; its pending insertion, if any, is
 ;         dropped.  AL=0, or 1 not a VFD drive.  Also from an interrupt.
 ;   AL=3  query: BL = a VFD drive.  AL=0, or 1 not a VFD drive; AH bit 0
@@ -335,16 +350,27 @@ sizes:    db ' 160K', ' 180K', ' 320K', ' 360K', ' 720K', ' 1.2M', '1.44M', '2.8
 ;         insertion going in now (any drive), bit 3 the driver busy,
 ;         bit 4 files were open on it for writing when its last
 ;         insertion took its image out (M8: not a refusal, as with a
-;         floppy); BH = why its last insertion was refused (E_, 0 none); CX = the
-;         insertions carried out so far (any drive).
+;         floppy; since the review, only with a yes); BH = why its last
+;         insertion was refused (E_, 0 none); CX = the insertions
+;         carried out so far (any drive).
 ;   AL=4  stacks: AL=0; BX, CX, DX = the bytes of the driver's, the safe
 ;         point's and the chooser's stacks never used so far (for the
 ;         tests: 0, one has been filled).
+;   AL=5  insert, the user having said yes to a change with files open
+;         on the drive to write: as AL=1, DX = the drive's generation
+;         (AL=6) when the user was asked.  The insertion goes on
+;         with such files open only if the generation is still DX at
+;         the safe point (no change since); the yes is for this
+;         request alone: a later AL=1 or AL=5 for the drive, a cancel,
+;         or the insertion carried out drop it.
+;   AL=6  generation: BL = a VFD drive.  AL=0, DX = its generation,
+;         counted up at every change of the image in it (or out of
+;         it); or AL=1, not a VFD drive.  Also from an interrupt.
 
 int2f:  pushf
         cmp ah, MPX_ID
         jne .chain
-        cmp al, 4
+        cmp al, 6
         ja .chain
         popf
         push di
@@ -382,6 +408,9 @@ int2f:  pushf
         cmp al, 2
         jb .insert
         je .cancel
+        cmp al, 5
+        je .insert
+        ja .gen
         mov ah, [es:di + S.pending]     ; query
         cmp byte [es:di + S.mounted], 0
         je .q1
@@ -397,6 +426,9 @@ int2f:  pushf
         or ah, 10h
 .q4:    mov bh, [es:di + S.reason]
         mov cx, [es:inserts]
+        mov al, 0
+        jmp .ret
+.gen:   mov dx, [es:di + S.gen]
         mov al, 0
         jmp .ret
 .cancel:
@@ -424,6 +456,7 @@ int2f:  pushf
         push bx
         push cx
         push si
+        mov ah, al                      ; 1, or 5: with a yes
         mov bx, di
         cli
         mov al, 3                       ; another drive's is pending, or
@@ -446,9 +479,15 @@ int2f:  pushf
         jmp .busy
 .ok:    mov [es:pslot], bx
         mov byte [es:bx + S.pending], 1
-        mov byte [es:work], 1
+        mov byte [es:bx + S.force], 0   ; this request's yes, or none
+        cmp ah, 5
+        jne .noyes
+        mov byte [es:bx + S.force], 1
+        mov [es:bx + S.fgen], dx
+.noyes: mov byte [es:work], 1
         mov al, 0
-.busy:  pop si
+.busy:  mov ah, MPX_ID
+        pop si
         pop cx
         pop bx
 .ret:   pop es
@@ -473,6 +512,7 @@ stack_unused:
 ; pslot in step; interrupts off meanwhile
 cancel: pushf
         cli
+        mov byte [es:di + S.force], 0   ; a yes is for its request alone
         cmp byte [es:di + S.pending], 0
         je .r
         mov byte [es:di + S.pending], 0
@@ -859,10 +899,15 @@ chooser:
         je .loop
         mov al, [csel]
         call build_path
-        mov bx, [catslot]
+        call risky                      ; files open to write: ask first
+        mov ax, MPX_ID << 8 | 1
+        jnc .ask
+        call confirm
+        jc .loop                        ; no: back to the list
+        mov ax, MPX_ID << 8 | 5         ; yes, for this generation (DX)
+.ask:   mov bx, [catslot]
         mov bl, [bx + S.drive]
         mov si, chpath
-        mov ax, MPX_ID << 8 | 1
         int 2Fh
         test al, al
         jz .done
@@ -879,6 +924,76 @@ chooser:
         mov dx, [curpos]
         int 10h
         jmp kb_give                     ; the keyboard the program's again
+
+; risky: CF if the catalog's drive is --rw, has an image, and a file is
+; open on it to write (files_open, from memory: DOS may be busy), DX =
+; its generation, read first.  What it sees may change before the safe
+; point, which looks again, and refuses a change it was not told yes to.
+risky:  mov bx, [catslot]
+        mov dx, [bx + S.gen]
+        cmp byte [bx + S.rw], 0
+        je .no
+        cmp byte [bx + S.mounted], 0
+        je .no
+        push dx
+        lea ax, [bx + S.dpb]
+        mov dx, cs
+        mov byte [fowr], 1
+        call files_open
+        mov byte [fowr], 0
+        pop dx
+        ret
+.no:    clc
+        ret
+
+; confirm: the question over the list, until Y (CF clear, yes), or N,
+; Esc or Enter (CF, no: the default).  Other keys do nothing.  DX kept.
+confirm:
+        push dx
+        mov dl, 1
+.row:   push dx
+        push ds
+        pop es
+        mov di, lbuf
+        mov cx, CWID
+        mov al, ' '
+        rep stosb
+        mov byte [lbuf], 0BAh
+        mov byte [lbuf + CWID - 1], 0BAh
+        mov bl, dl
+        xor bh, bh
+        shl bx, 1
+        mov si, [m_ask - 2 + bx]
+        test si, si
+        jz .put
+        mov di, lbuf + 3
+        call lcopy
+.put:   pop dx
+        push dx
+        mov ah, [cfr]
+        call putline
+        pop dx
+        inc dl
+        cmp dl, CROWS + 1
+        jb .row
+.key:   xor ah, ah
+        pushf
+        call far [cs:old16]
+        cmp ah, 01h                     ; Esc
+        je .no
+        cmp al, 0Dh                     ; Enter (either)
+        je .no
+        and al, 0DFh
+        cmp al, 'N'
+        je .no
+        cmp al, 'Y'
+        jne .key
+        pop dx
+        clc
+        ret
+.no:    pop dx
+        stc
+        ret
 
 ; kb_take: the program's keyboard state, kept from the chooser before it
 ; touches anything: the lock and Insert toggles (BDA 417h, bits 4 to 7),
@@ -1347,6 +1462,16 @@ m_ctitle: db ' VFD ', 0
 m_cnone:  db 'no images', 0
 m_chelp:  db ' read-only ', 0CDh, ' ', 18h, 19h, ' Enter Esc ', 0
 m_chelpw: db ' read-write ', 0CDh, ' ', 18h, 19h, ' Enter Esc ', 0
+; the chooser's question (confirm), a line of the list each (0: blank)
+m_ask:    dw 0, m_ask1, m_ask2, m_ask3, m_ask4, m_ask5, 0, m_ask6, 0
+          dw m_ask7, 0, 0, 0, 0, 0
+m_ask1:   db 'Files are open for writing on', 0
+m_ask2:   db 'this drive. A program writing', 0
+m_ask3:   db 'through them after the change', 0
+m_ask4:   db 'writes to the next disk, which', 0
+m_ask5:   db 'can damage its image.', 0
+m_ask6:   db 'Change the disk anyway?', 0
+m_ask7:   db 'Y yes      N, Esc, Enter no', 0
 
 ; ----------------------------------------------------------------------
 ; INT 21h: the safe point.  An insertion (INT 2Fh AL=1, or VFD INSERT)
@@ -1507,6 +1632,10 @@ rint24: mov byte [cs:rcrit], 1
 insert:
         push cs
         pop es
+        mov al, [bp + S.force]          ; the request's yes, if any (no
+        mov [iforce], al                ; request comes in meanwhile:
+        mov ax, [bp + S.fgen]           ; inwork refuses it)
+        mov [ifgen], ax
         mov byte [bp + S.stamperr], 0
         mov byte [bp + S.openwr], 0
         mov di, bp
@@ -1517,16 +1646,22 @@ insert:
 .kept:  mov [bp + S.reason], al         ; the drive keeps its image
         jmp .count
 .clean: cmp byte [bp + S.rw], 0          ; a --rw drive's image, before it
-        je .out                         ; comes out: DOS's buffers for it
-        cmp byte [bp + S.mounted], 0    ; written to it, or it stays in
-        je .out                         ; (E_FLUSH).  Files open on it to
-        lea ax, [bp + S.dpb]            ; write do not stop it, as they do
-        mov dx, cs                      ; not stop a floppy's change (an
-        mov byte [fowr], 1              ; installer may hold one open while
-        call files_open                 ; it asks for the next disk); STATUS
-        mov byte [fowr], 0              ; says they were open, once the
-        mov byte [owr], 0               ; image is out (not if it stays)
-        jnc .flush
+        je .out                         ; comes out: files open on it to
+        cmp byte [bp + S.mounted], 0    ; write stop it (E_WFILES) unless
+        je .out                         ; the user said yes to this change
+        lea ax, [bp + S.dpb]            ; of this image (AL=5: the drive's
+        mov dx, cs                      ; generation as it was asked; the
+        mov byte [fowr], 1              ; chooser and the commands ask, an
+        call files_open                 ; installer may hold one open while
+        mov byte [fowr], 0              ; it asks for the next disk); then
+        mov byte [owr], 0               ; DOS's buffers written to it, or
+        jnc .flush                      ; it stays in (E_FLUSH).  STATUS
+        mov al, E_WFILES                ; says files were open, once the
+        cmp byte [iforce], 0            ; image is out
+        je .kept
+        mov dx, [ifgen]
+        cmp dx, [bp + S.gen]
+        jne .kept
         mov byte [owr], 1
 .flush: mov byte [rcrit], 0
         mov ah, 0Dh
@@ -1546,6 +1681,7 @@ insert:
         mov byte [bp + S.mounted], 0
         mov byte [bp + S.changed], 1
         mov byte [bp + S.wrote], 0
+        inc word [bp + S.gen]
         mov si, ppath
         lea di, [bp + S.imgpath]
         mov cx, 64
@@ -1655,14 +1791,15 @@ retry_leaks:
         ret
 
 ; files_open: CF if a file is open on the drive whose DPB is DX:AX (an
-; SFT entry in use, not a device or a network file, on that DPB)
+; SFT entry in use, not a device or a network file, on that DPB).  No
+; DOS call (rlol), so that the chooser can ask too: from inside DOS,
+; what it sees may be about to change, and the safe point looks again.
 files_open:
         push es
         mov [tdpb], ax
         mov [tdpb + 2], dx
-        mov ah, 52h
-        int 21h
-        les di, [es:bx + 4]             ; the first SFT block
+        les di, [rlol]
+        les di, [es:di + 4]             ; the first SFT block
 .blk:   cmp di, 0FFFFh
         je .none
         mov cx, [es:di + 4]
@@ -3189,7 +3326,14 @@ check_dos:
         ja .ok
         cmp byte [dosmin], 10
         jb .old
-.ok:    mov word [cdssize], 51h         ; DOS 3.x
+.ok:    push es
+        mov ah, 52h                     ; the list of lists, for files_open
+        int 21h
+        mov [rlol], bx
+        mov [rlol + 2], es
+        pop es
+        mov al, [dosmaj]
+        mov word [cdssize], 51h         ; DOS 3.x
         mov word [drvoff], 12h          ; dpb_driver_addr, DOS 2 and 3
         mov word [sfsize], 35h          ; an SFT entry
         cmp al, 4
@@ -3423,9 +3567,9 @@ res_close:
 cmd_mount:
         call check_dos
         mov cx, [argc]                  ; the options after d: and the
-        cmp cx, 3                       ; image: --replace, --rw, each
-        jb .nops                        ; once
-        cmp cx, 5
+        cmp cx, 3                       ; image: --replace, --rw, --force,
+        jb .nops                        ; each once
+        cmp cx, 6
         ja .nops
         mov bx, argv + 6
         sub cx, 3
@@ -3438,7 +3582,14 @@ cmd_mount:
         jne .badopt
         mov byte [replace], 1
         jmp .onext
-.rw:    mov di, s_rw
+.rw:    mov di, s_force
+        call streq
+        jne .rw2
+        cmp byte [force], 0
+        jne .badopt
+        mov byte [force], 1
+        jmp .onext
+.rw2:   mov di, s_rw
         call streq
         jne .badopt
         cmp byte [stg + S.rw], 0
@@ -3568,8 +3719,12 @@ cmd_mount:
         ; a drive VFD serves: change the image in it
 .same:  mov [rslot], bx
         call wfiles                     ; --rw: files open on the old image
-        rcl byte [stg + S.openwr], 1    ; to write: not refused (a floppy's
-        mov es, [rseg]                  ; change is not); said once done
+        rcl byte [stg + S.openwr], 1    ; to write: only if the user says
+        call ask_change                 ; so (or --force); said once done
+        jnc .nowf
+        mov dx, m_wfiles2
+        jmp fail_close
+.nowf:  mov es, [rseg]
         call release_leaks              ; handles kept from before first:
         jnc .noleak                     ; none may pile up
         mov dx, m_oldopen
@@ -3604,6 +3759,7 @@ cmd_mount:
         mov cx, S.mend
         cli
         rep movsb
+        inc word [es:di + S.gen - S.mend]
         sti
         call wfiles_done                ; the change is made
         call keep_res                   ; closed only now: no gap
@@ -4617,7 +4773,12 @@ cmd_eject:
         call check_dos
         cmp word [argc], 2
         je .n2
-        mov si, [argv]
+        cmp word [argc], 3
+        jne .ops
+        mov si, [argv + 4]
+        call opt_force
+        je .n2
+.ops:   mov si, [argv]
         mov dx, m_operands
         jmp usage_error
 .n2:    mov si, [argv + 2]
@@ -4632,8 +4793,12 @@ cmd_eject:
         mov [rslot], bx
         call guard
         call wfiles                     ; --rw: files open on it to write:
-        rcl byte [stg + S.openwr], 1    ; not refused; said once it is out
-        mov ah, 0Dh
+        rcl byte [stg + S.openwr], 1    ; only if the user says so (or
+        call ask_change                 ; --force); said once it is out
+        jnc .flush
+        mov dx, m_wfiles2
+        jmp fail
+.flush: mov ah, 0Dh
         int 21h
         cmp byte [criterr], 0           ; DOS's buffers may not be written:
         je .eject                       ; the image stays in the drive
@@ -4658,6 +4823,7 @@ cmd_eject:
         mov byte [es:di + S.mounted], 0
         mov byte [es:di + S.changed], 1
         mov byte [es:di + S.wrote], 0
+        inc word [es:di + S.gen]
         mov bx, 0FFFFh
         xchg bx, [es:di + S.imghandle]
         sti
@@ -4729,6 +4895,74 @@ keep_res:
 .keep:  mov [es:si], bx
         pop si
         stc
+.r:     ret
+
+; opt_force: ZF and force set if SI is --force (EJECT's and INSERT's
+; option)
+opt_force:
+        mov di, s_force
+        call streq
+        jne .r
+        mov byte [force], 1
+.r:     ret
+
+; ask_change: CF clear if the change may go on: no files open to write
+; ([stg + S.openwr] 0, as wfiles found), --force, or the user's yes:
+; "vfd: files are open for writing on A:. ..." and "Change the disk
+; anyway (y/N)? ", the answer a line of standard input, yes only if it
+; starts with Y or y (its end, or nothing, is no).  When the answer
+; comes from a file, its line's end is said, as the console would have
+; echoed it.  CF if no.
+ask_change:
+        test byte [stg + S.openwr], 1   ; (CF clear)
+        jz .r
+        cmp byte [force], 0
+        jne .yes
+        mov si, m_prefix
+        call puts
+        mov si, m_wfq1
+        call puts
+        mov al, [drive]
+        call putdrive
+        mov si, m_wfq2
+        call puts
+        mov byte [answer], 0
+.read:  mov ah, 3Fh                     ; a byte at a time, to the line's
+        xor bx, bx                      ; end (LF), the file's (0 bytes
+        mov cx, 1                       ; read, or ^Z), or an error
+        mov dx, abyte
+        int 21h
+        jc .got
+        test ax, ax
+        jz .got
+        mov al, [abyte]
+        cmp al, 1Ah
+        je .got
+        cmp al, 0Ah
+        je .got
+        cmp byte [answer], 0            ; the first that is not a blank
+        jne .read
+        cmp al, ' '
+        je .read
+        cmp al, 9
+        je .read
+        mov [answer], al
+        jmp .read
+.got:   mov ax, 4400h                   ; not the console: its line's end
+        xor bx, bx
+        int 21h
+        jc .nl
+        test dl, 80h
+        jnz .judge
+.nl:    mov si, m_nl
+        call puts
+.judge: mov al, [answer]
+        and al, 0DFh
+        cmp al, 'Y'
+        je .yes
+        stc
+        ret
+.yes:   clc
 .r:     ret
 
 ; wfiles_done: "vfd: A: changed its disk with files open for writing on
@@ -4855,7 +5089,12 @@ cmd_insert:
         call check_dos
         cmp word [argc], 3
         je .n3
-        mov si, [argv]
+        cmp word [argc], 4
+        jne .ops
+        mov si, [argv + 6]
+        call opt_force
+        je .n3
+.ops:   mov si, [argv]
         mov dx, m_operands
         jmp usage_error
 .n3:    mov si, [argv + 2]
@@ -4877,10 +5116,25 @@ cmd_insert:
         jnc .named
         mov dx, m_noopen
         jmp fail_name
-.named: mov si, imgpath
+.named: mov es, [rseg]                  ; --rw, files open on it to write:
+        mov bx, [rslot]                 ; only if the user says so (or
+        push word [es:bx + S.gen]       ; --force), for the image in it
+        call wfiles                     ; now (its generation, read first)
+        rcl byte [stg + S.openwr], 1
+        pop dx
+        mov ax, MPX_ID << 8 | 1
+        test byte [stg + S.openwr], 1
+        jz .req
+        push dx
+        call ask_change
+        pop dx
+        mov ax, MPX_ID << 8 | 5
+        jnc .req
+        mov dx, m_wfiles2
+        jmp fail
+.req:   mov si, imgpath
         mov bl, [drive]
         push ds
-        mov ax, MPX_ID << 8 | 1
         int 2Fh
         pop ds
         test al, al
@@ -5552,11 +5806,12 @@ s_refresh: db 'REFRESH', 0
 s_hotkey:  db 'HOTKEY', 0
 s_replace: db '--REPLACE', 0
 s_rw:      db '--RW', 0
+s_force:   db '--FORCE', 0
 
 m_usage:
-        db 'Usage: VFD MOUNT d: image|directory [--replace] [--rw]', 13, 10
-        db '       VFD INSERT d: image', 13, 10
-        db '       VFD EJECT d:', 13, 10
+        db 'Usage: VFD MOUNT d: image|directory [--replace] [--rw] [--force]', 13, 10
+        db '       VFD INSERT d: image [--force]', 13, 10
+        db '       VFD EJECT d: [--force]', 13, 10
         db '       VFD REFRESH', 13, 10
         db '       VFD HOTKEY [combination]', 13, 10
         db '       VFD STATUS', 13, 10
@@ -5579,6 +5834,9 @@ m_usage:
         db '      --replace  let d: be a real floppy drive, until UNLOAD', 13, 10
         db '      --rw       writable: every image put in d: is written in', 13, 10
         db '                 place (use working copies of valuable ones)', 13, 10
+        db '      --force    change a --rw disk with files open for writing', 13, 10
+        db '                 on it without asking (MOUNT, INSERT and EJECT', 13, 10
+        db '                 ask, as the chooser does)', 13, 10
         db '  -h, --help     display this help and exit', 13, 10
         db '      --version  output version information and exit', 13, 10, 0
 m_chooses: db " chooses from '", 0
@@ -5650,6 +5908,10 @@ m_differ:  db 'reading its sectors directly does not give the file', 0
 m_critins: db 'a disk error while it was checked', 0
 m_cleanup: db 'DOS would still not close an image VFD is done with', 0
 m_wfiles2: db 'files are open for writing on the drive', 0
+m_wfq1:    db 'files are open for writing on ', 0
+m_wfq2:    db '.  A program writing through them after', 13, 10
+           db 'the change writes to the next disk, which can damage its image.', 13, 10
+           db 'Change the disk anyway (y/N)? ', 0
 m_flush:   db "DOS's buffers could not be written to the disk in the drive", 0
 m_rwdos:   db 'read-write mounts need a DOS version VFD has been tested on (4.00)', 0
 m_rwdrv:   db "read-write mounts need the host drive on IO.SYS's own driver", 0
@@ -5727,6 +5989,10 @@ cdsdpb:   resd 1
 lol:      resd 1
 isreplace: resb 1
 replace:  resb 1
+force:    resb 1                  ; --force: a change with files open to
+                                  ; write goes on without asking
+answer:   resb 1                  ; ask_change: the answer's first letter
+abyte:    resb 1                  ; and a byte of it
 rseg:     resw 1
 gr_rseg:  resw 1                  ; give_res's
 gr_h:     resw 1

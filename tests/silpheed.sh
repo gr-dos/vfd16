@@ -19,8 +19,10 @@
 #           working copies); the same answers; at "insert Disk 2" the
 #           chooser (Ctrl+Alt+F12, Down, Enter) puts disk 2 in.
 #           INSTALL.EXE keeps RESOURCE.CFG open for writing on disk 1
-#           while its batch file asks for disk 2: the change goes on, as
-#           a floppy's does (M8), and STATUS says files were open
+#           while its batch file asks for disk 2: the chooser asks
+#           whether to change the disk anyway, Y says yes, and the
+#           change goes on, as a floppy's does; STATUS says files were
+#           open
 #
 # Then on the host: C:\SIERRA the same after both; RESOURCE.CFG on
 # VFD's disk 1 the floppy's; disk 1 changed only in RESOURCE.CFG's
@@ -122,7 +124,8 @@ vfd >c:\o2.txt
 vfd unload >c:\o3.txt
 call rc 3
 EOS
-keys 'key ctrl-alt-f12' 'until read-write = ^v' 'key down ret' > vfd/keys.txt
+keys 'key ctrl-alt-f12' 'until read-write = ^v' 'key down ret' \
+    'until Change the disk anyway?' 'screen ask' 'key y' > vfd/keys.txt
 KEYS=$work/vfd/keys.txt bootc vfd
 
 cd vfd || exit 2
@@ -131,6 +134,7 @@ says 1 "A: chooses from 'C:\\SILPH': 2 images"
 says 2 "A: is C:\\SILPH\\DISK2.IMG"
 says 2 "A: changed its disk with files open for writing on it"
 rc 3 0
+check "the chooser asked first, files open on disk 1" grep -q 'Files are open for writing on' ask
 cd ..
 rm -rf sf sv
 mkdir sf sv
