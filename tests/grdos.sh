@@ -24,7 +24,7 @@
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
 #   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
-#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty) and the tools vfdtrace and vfdbench, as .com files (default:
+#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty, lowmem) and the tools vfdtrace and vfdbench, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -48,7 +48,7 @@ done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
-         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
+         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/lowmem.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -309,7 +309,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
 for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace vfdbench \
-         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty; do
+         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty lowmem; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -3333,6 +3333,9 @@ cd ..
 # bits checked against Python's: a run that crosses midnight (the tick
 # count back to 0 after 1800B0h), 65535 passes of 65535 sectors in a
 # tick and in almost a day, no time at all; pass counts it refuses.
+# (F4) Run with 8K free (LOWMEM): not enough memory for its buffer;
+# with 40K, it runs.  A drive DOS does not have; a DPB saying 1024-byte
+# sectors (FAULT 32768): refused.
 
 bench_line() {  # sectors passes start stop: the line VFDBENCH prints
     python3 - "$@" <<'EOS'
@@ -3361,6 +3364,11 @@ mkdir -p bench
         printf '%s\n' "vfdbench $bad >c:\\o$n.txt" "call rc $n"
         n=$((n + 1))
     done
+    printf '%s\n' 'lowmem 8 c:\vfdbench.com a: >c:\o30.txt' 'call rc 30' \
+        'lowmem 40 c:\vfdbench.com a: >c:\o31.txt' 'call rc 31' \
+        'vfdbench q: >c:\o32.txt' 'call rc 32' \
+        'fault 32768 >c:\o33.txt' 'vfdbench a: >c:\o34.txt' 'call rc 34' \
+        'fault 0 >nul' 'vfdbench a: >c:\o35.txt' 'call rc 35'
 } > bench/steps.txt
 bootc bench
 cd bench || exit 2
@@ -3377,6 +3385,17 @@ for bad in 1 2 3 4 5 6; do
     says $n "usage: VFDBENCH"
     n=$((n + 1))
 done
+rc 30 2
+says 30 "error: not enough memory"
+rc 31 0
+says 31 "A: 2880 sectors, 1 pass, "
+rc 32 2
+says 32 "error: Q: is not a drive DOS has"
+says 33 "fault 32768"
+rc 34 2
+says 34 "error: A: has 1024-byte sectors (VFDBENCH reads 512-byte ones)"
+rc 35 0
+says 35 "A: 2880 sectors, 1 pass, "
 cd ..
 
 # ------------------------------------------------------------------

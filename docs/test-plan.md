@@ -566,7 +566,10 @@ In CI, added in M8 (`tests/grdos.sh`):
   after 1800B0h), 65535 passes of 65535 sectors in one tick and in
   almost a day, no time at all; pass counts of 0, over 65535, not
   digits, an extra operand, and a tick count over 32 bits refused
-  (status 1).
+  (status 1). (F4) With 8K free (LOWMEM) it says there is not enough
+  memory for its buffer, with 40K it runs; a drive DOS does not have,
+  and a DPB saying 1024-byte sectors (FAULT 32768), are refused
+  (status 2).
 
 On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where
 there is one): SHARE, the phantom A: (Q1), DIR, COPY and FC, the

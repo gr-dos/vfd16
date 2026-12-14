@@ -380,9 +380,10 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   `tests/drvstub.asm`, `tests/wbcache.asm`, `tests/pwrite.asm`,
   `tests/stacks.asm`, `tests/xlink.py`, `tests/pwplan.py`: M7's test
   helpers for writable mounts (see each file's header)
-- `tests/ask.asm`, `tests/rundirty.asm`: test helpers that print VFD's
-  query for a drive, and run a command while a file is open to write
-  and a buffer of DOS's is dirty
+- `tests/ask.asm`, `tests/rundirty.asm`, `tests/lowmem.asm`: test
+  helpers that print VFD's query for a drive, run a command while a
+  file is open to write and a buffer of DOS's is dirty, and run a
+  program with little memory free
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan

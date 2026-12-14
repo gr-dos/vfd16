@@ -16,12 +16,18 @@
 ; start and end the tick counts, as a run would ("?:" the drive).
 ; Compare
 ; VFD's A: with the host drive under it, and with a real floppy where
-; there is one.  The drive's size comes from its boot sector's BPB:
-; its 16-bit total, or for a drive of more than 65535 sectors (DOS 4's
-; large-volume INT 25h, a request packet) the first 65535 only.
+; there is one.  The drive's sector size and size come from DOS (its
+; DPB, INT 21h AH=32h): sectors of 512 bytes only (else "error: d: has
+; N-byte sectors"), and the sectors up to its last cluster's end, or of
+; a drive of more than 65535 the first 65535 only (DOS 4's large-volume
+; INT 25h, a request packet, where DOS asks for it); a DPB that gives
+; no sectors at all is refused ("error: d:'s drive parameters are
+; not usable").  The 16K buffer is reserved through DOS, with a stack
+; of VFDBENCH's own: "error: not enough memory" if it cannot be.
 ; Exits 0; 1, the usage line, for operands it does not take (a pass
 ; count of 0, over 65535 or not a number); 2 with "error AT n CODE
-; xxxx" (the sector, INT 25h's AX).
+; xxxx" (the sector, INT 25h's AX), or one of the errors above, or
+; "error: no drive d:".  Critical errors are failed.
 ; 8086, DOS 3.0 or later.
 ;
 ; Build: nasm -f bin -o vfdbench.com vfdbench.asm
@@ -30,7 +36,13 @@
         org 100h
 
 CHUNK   equ 32
+BUFPARAS equ CHUNK * 512 / 16
 
+        cld
+        mov sp, stacktop                ; a stack inside the program
+        mov ax, 2524h                   ; critical errors: fail
+        mov dx, int24
+        int 21h
         mov si, 81h
         call skip
         push si                         ; /CALC, any case
@@ -66,29 +78,75 @@ CHUNK   equ 32
         cmp byte [si], 0Dh
         jne usage
 .np:
-        mov ax, cs                      ; the buffer: the next 16K
-        add ax, (theend - $$ + 100h + 15) >> 4
+        mov ah, 4Ah                     ; the program and its buffer,
+        mov bx, PROGPARAS + BUFPARAS    ; from DOS (ES = the PSP)
+        int 21h
+        mov dx, s_nomem
+        jc error
+        mov ax, cs
+        add ax, PROGPARAS
         mov [bufseg], ax
 
-        xor ax, ax                      ; the boot sector, for the size
-        mov cx, 1
-        call read
-        jnc .boot
-        cmp ax, 0207h                   ; a large volume (DOS 4): its
-        jne fail                        ; request packet
+        mov dl, [drive]                 ; the sector size and the size,
+        inc dl                          ; from the DPB
+        push ds
+        mov ah, 32h
+        int 21h
+        mov dx, [bx + 2]                ; bytes per sector
+        mov cx, [bx + 0Dh]              ; the highest cluster
+        mov di, [bx + 0Bh]              ; the first data sector
+        mov ah, [bx + 4]                ; sectors a cluster, - 1
+        pop ds
+        cmp al, 0FFh
+        jne .dpb
+        mov dx, s_nodrv
+        jmp error_drv
+.dpb:   cmp dx, 512
+        je .s512
+        push dx
+        mov dx, s_err1
+        call print
+        mov al, [drive]
+        call putdrv
+        mov dx, s_has
+        call print
+        pop ax
+        call putdec
+        mov dx, s_secsz
+        call print
+        mov ax, 4C02h
+        int 21h
+.s512:  cmp cx, 2                       ; sectors: first data + (highest
+        jb .bad                         ; - 1) * per cluster
+        dec cx
+        mov al, ah
+        xor ah, ah
+        inc ax
+        mul cx
+        add ax, di
+        adc dx, 0
+        mov cx, ax
+        or cx, dx
+        jnz .tot
+.bad:   mov dx, s_baddpb
+        jmp error_drv
+.tot:   test dx, dx
+        jz .t16
+        mov ax, 0FFFFh                  ; more: the first 65535
+.t16:   mov [total], ax
+
+        xor ax, ax                      ; the boot sector: INT 25h's
+        mov cx, 1                       ; form (DOS 4's large volumes
+        call read                       ; want a request packet)
+        jnc .go
+        cmp ax, 0207h
+        jne fail
         mov byte [huge], 1
         xor ax, ax
         mov cx, 1
         call read
         jc fail
-.boot:  mov es, [bufseg]
-        mov ax, [es:13h]                ; total sectors, 16 bits
-        test ax, ax
-        jnz .tot
-        mov byte [huge], 1              ; more: the first 65535
-        dec ax
-.tot:   mov [total], ax
-
+.go:
         call ticks
         mov [start], ax
         mov [start + 2], dx
@@ -363,6 +421,38 @@ usage:  mov dx, s_usage
         mov ax, 4C01h
         int 21h
 
+; error: "error: MESSAGE" (DX), status 2; error_drv: "error: d:MESSAGE"
+error_drv:
+        push dx
+        mov dx, s_err1
+        call print
+        mov al, [drive]
+        call putdrv
+        pop dx
+        jmp error.m
+error:  push dx
+        mov dx, s_err1
+        call print
+        pop dx
+.m:     call print
+        mov dx, s_nl
+        call print
+        mov ax, 4C02h
+        int 21h
+
+; putdrv: drive AL as "A:"
+putdrv: add al, 'A'
+        mov dl, al
+        mov ah, 2
+        int 21h
+        mov dl, ':'
+        mov ah, 2
+        int 21h
+        ret
+
+int24:  mov al, 3
+        iret
+
 ; ticks: DX:AX = the BIOS's tick count
 ticks:  push ds
         xor ax, ax
@@ -496,5 +586,15 @@ s_err:  db 'error AT $'
 s_code: db ' CODE $'
 s_nl:   db 13, 10, '$'
 s_usage: db 'usage: VFDBENCH d: [passes, 1 to 65535]', 13, 10, '$'
+s_err1: db 'error: $'
+s_nomem: db 'not enough memory$'
+s_nodrv: db ' is not a drive DOS has$'
+s_baddpb: db "'s drive parameters are not usable$"
+s_has:  db ' has $'
+s_secsz: db '-byte sectors (VFDBENCH reads 512-byte ones)', 13, 10, '$'
 
+        align 2
+        times 512 db 0
+stacktop:
 theend:
+PROGPARAS equ (theend - $$ + 100h + 15) >> 4
