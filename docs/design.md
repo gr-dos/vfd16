@@ -872,6 +872,21 @@ originals were byte-identical afterwards.
   "insert Disk 2" `PAUSE` cannot be answered by a VFD MOUNT at the
   prompt, only by the chooser (M5).
 
+**M8: the install on VFD, verified** (`tests/silpheed.sh DISK1 DISK2`,
+outside CI: two QEMU boots of GR-DOS, keys typed as a person would).
+With `VFD MOUNT A: C:\SILPH --rw` (working copies of both disks), the
+same answers, and the chooser at "insert Disk 2" (Ctrl+Alt+F12, Down,
+Enter), the install ends as one from a real (emulated) floppy drive
+does: `C:\SIERRA` the same, file for file; `RESOURCE.CFG` on disk 1 the
+same; disk 1 changed only in that file's directory sector and data,
+disk 2 not at all; `fsck.fat` finds nothing new. One thing M7 got
+wrong showed only here: `INSTALL.EXE` keeps `RESOURCE.CFG` open for
+writing while the batch file asks for disk 2, and M7 refused a change
+with a file open to write, so the batch asked forever (M7's VFD fails
+the script). A floppy's change is not refused, and DOS's close then
+writes nothing to disk 2 ("Writable media", item 1); VFD now does the
+same.
+
 **Conclusion for Silpheed: D1 is sufficient; no hybrid INT 13h hook.**
 It needs **writable media** (M7) for one in-place file write on disk 1,
 and the **chooser** (M5) to change disks inside a `PAUSE`. Not traced:
