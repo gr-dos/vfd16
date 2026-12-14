@@ -24,12 +24,22 @@
 #           change goes on, as a floppy's does; STATUS says files were
 #           open
 #
-# Then on the host: C:\SIERRA the same after both; RESOURCE.CFG on
-# VFD's disk 1 the floppy's; disk 1 changed only in RESOURCE.CFG's
-# directory sector and data; disk 2 not changed at all; fsck.fat finds
-# nothing on disk 1 it does not find on the original, and C: passes.
+# Then on the host: every file needed out of both boots' disks (each
+# copy checked); C:\SIERRA complete after each install, by itself:
+# for the disks below, exactly the files of tests/silpheed.sha256 (the
+# install's 42, made with these answers from the original disks;
+# names and digests only), SIERRA.EXE and S.EXE among them, and that
+# check shown to refuse a tree missing a file; then the same after
+# both; RESOURCE.CFG on VFD's disk 1 the floppy's; disk 1 changed only
+# in RESOURCE.CFG's directory sector and data; disk 2 not changed at
+# all; fsck.fat finds nothing on disk 1 it does not find on the
+# original, and C: passes.  Other disks are tried, but with no manifest
+# (unless MANIFEST names one) the result is only that VFD's install is
+# the floppy's, not that either is complete: the script says so, and
+# exits 3 if every check passed.
 #
-# Environment: QEMU, KEEP=1 (tests/harness.sh).
+# Environment: QEMU, KEEP=1 (tests/harness.sh), MANIFEST (a sha256sum
+# list of C:\SIERRA's files, for other disks).
 
 set -u
 
@@ -47,8 +57,15 @@ done
 # tried, with a warning
 D1_SHA256=b99b0ea09a2e6f7e0501b9286511db909b4437bd512e1bf79fa5aa2b37439233
 D2_SHA256=1e12248b53aa2e7d22f755dad339362dd8918f44daf6d7ae2fdea90de38aabe8
-echo "$D1_SHA256  $d1" | sha256sum -c --status || echo "warning: $d1 is not the disk 1 these steps were written for" >&2
-echo "$D2_SHA256  $d2" | sha256sum -c --status || echo "warning: $d2 is not the disk 2 these steps were written for" >&2
+known=1
+echo "$D1_SHA256  $d1" | sha256sum -c --status || { known=0; echo "warning: $d1 is not the disk 1 these steps were written for" >&2; }
+echo "$D2_SHA256  $d2" | sha256sum -c --status || { known=0; echo "warning: $d2 is not the disk 2 these steps were written for" >&2; }
+manifest=
+if [ -n "${MANIFEST:-}" ]; then
+    manifest=$(realpath "$MANIFEST")
+elif [ $known = 1 ]; then
+    manifest=$top/tests/silpheed.sha256
+fi
 
 . "$top/tests/harness.sh"
 fetch_grdos
@@ -138,17 +155,41 @@ check "the chooser asked first, files open on disk 1" grep -q 'Files are open fo
 cd ..
 rm -rf sf sv
 mkdir sf sv
-mcopy -s -n -i "floppy/hd.img@@$HD_OFFSET" ::SIERRA sf/ 2>/dev/null
-mcopy -s -n -i "vfd/hd.img@@$HD_OFFSET" ::SIERRA sv/ 2>/dev/null
+check "C:\\SIERRA copied out after the floppy install" \
+    mcopy -s -n -i "floppy/hd.img@@$HD_OFFSET" ::SIERRA sf/
+check "C:\\SIERRA copied out after VFD's install" \
+    mcopy -s -n -i "vfd/hd.img@@$HD_OFFSET" ::SIERRA sv/
+rm -f v1.img v2.img rv.cfg rf.cfg
+check "disk 1 and 2 copied out after VFD's install" \
+    sh -c "mcopy -n -i 'vfd/hd.img@@$HD_OFFSET' ::SILPH/DISK1.IMG v1.img && mcopy -n -i 'vfd/hd.img@@$HD_OFFSET' ::SILPH/DISK2.IMG v2.img"
+check "RESOURCE.CFG copied out of both disk 1s" \
+    sh -c "mcopy -n -i v1.img ::RESOURCE.CFG rv.cfg && mcopy -n -i fl1.img ::RESOURCE.CFG rf.cfg"
+
+# complete: exactly the manifest's files, each as it lists it
+complete() {  # DIR
+    [ -n "$manifest" ] || return 1
+    (cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$1.files"
+    awk '{ print $2 }' "$manifest" | LC_ALL=C sort | cmp -s - "$1.files" &&
+        (cd "$1" && sha256sum -c --quiet "$manifest" >/dev/null 2>&1)
+}
+incomplete() { ! complete "$1"; }
+if [ -n "$manifest" ]; then
+    m=$(wc -l < "$manifest")
+    check "the floppy install is complete: the manifest's $m files" complete sf
+    check "VFD's install is complete: the manifest's $m files" complete sv
+    for x in SIERRA.EXE S.EXE; do
+        check "VFD's install has SILPHEED\\$x" [ -s "sv/SIERRA/SILPHEED/$x" ]
+    done
+    rm -rf sn
+    cp -r sv sn
+    rm -f sn/SIERRA/SILPHEED/RESOURCE.022
+    check "the completeness check refuses a tree missing RESOURCE.022" incomplete sn
+fi
 n=$(find sv -type f | wc -l)
 check "C:\\SIERRA after VFD's install is the floppy install's ($n files)" \
-    sh -c "[ $n -gt 0 ] && diff -r sf sv"
-mcopy -n -i "vfd/hd.img@@$HD_OFFSET" ::SILPH/DISK1.IMG v1.img
-mcopy -n -i "vfd/hd.img@@$HD_OFFSET" ::SILPH/DISK2.IMG v2.img
+    sh -c "[ $n -gt 0 ] && [ -s sf/SIERRA/SILPHEED/SIERRA.EXE ] && diff -r sf sv"
 check "disk 2 unchanged (VFD)" cmp -s v2.img s2.img
 check "disk 2 unchanged (floppy)" cmp -s fl2.img s2.img
-mcopy -n -i v1.img ::RESOURCE.CFG rv.cfg
-mcopy -n -i fl1.img ::RESOURCE.CFG rf.cfg
 check "RESOURCE.CFG on disk 1 is the floppy install's" cmp -s rv.cfg rf.cfg
 # disk 1's changed sectors: RESOURCE.CFG's directory sector and data
 # (DOS writes the whole of each, so the bytes after its 31 may differ)
@@ -183,4 +224,9 @@ fsck.fat -n v1.img 2>&1 | sed 's/v1\.img/IMG/' | grep -v '^IMG: ' > v1fsck.log
 check "fsck.fat finds nothing new on disk 1" cmp -s s1fsck.log v1fsck.log
 dd if=vfd/hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
+if [ -z "$manifest" ]; then
+    echo "NOTE: not the Silpheed 2.2 disks this script knows, and no MANIFEST:"
+    echo "      VFD's install matches the floppy's, but neither is checked complete."
+    [ "$fail" -eq 0 ] && { finish; exit 3; }
+fi
 finish

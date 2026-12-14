@@ -531,11 +531,18 @@ Outside CI (licensed media, given by path; never in this repository):
   two QEMU boots of GR-DOS with keys typed as a person would: from a
   real (emulated) floppy drive, the disks changed through QEMU's
   monitor; and from VFD's `--rw` A: on a directory of working copies,
-  the chooser answering "insert Disk 2". `C:\SIERRA` the same after
+  the chooser answering "insert Disk 2". Each install complete by
+  itself (the review's F5): for the known 2.2 disks, exactly the 42
+  files of `tests/silpheed.sha256` (names and digests, made from the
+  original disks with the same answers), `SIERRA.EXE` and `S.EXE`
+  among them, and the check shown to refuse a tree missing one; every
+  file copied out checked. `C:\SIERRA` the same after
   both, `RESOURCE.CFG` the same, disk 1 changed only in its directory
   sector and data, disk 2 not at all, `fsck.fat` finding nothing new.
   M7's VFD fails it (the change refused while INSTALL.EXE holds
-  `RESOURCE.CFG` open: the batch asks for disk 2 forever).
+  `RESOURCE.CFG` open: the batch asks for disk 2 forever). Other disks
+  (no manifest, unless `MANIFEST` gives one): the script says the
+  installs only match, not that they are complete, and exits 3.
 - **`tests/otherdos.sh 330|500 DISK DISK`**: MS-DOS 3.30 (C: made with
   its FORMAT /S: its SYS writes no boot sector) and 5.00 (its SYS,
   SHARE, MEM and CHKDSK expanded by `tests/szdd.py`), booted from C:

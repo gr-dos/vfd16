@@ -910,7 +910,8 @@ With `VFD MOUNT A: C:\SILPH --rw` (working copies of both disks), the
 same answers, and the chooser at "insert Disk 2" (Ctrl+Alt+F12, Down,
 Enter; it asks "Change the disk anyway?", RESOURCE.CFG being open for
 writing: Y), the install ends as one from a real (emulated) floppy drive
-does: `C:\SIERRA` the same, file for file; `RESOURCE.CFG` on disk 1 the
+does, and both are complete (the 42 files of `tests/silpheed.sha256`,
+the known disks' install): `C:\SIERRA` the same, file for file; `RESOURCE.CFG` on disk 1 the
 same; disk 1 changed only in that file's directory sector and data,
 disk 2 not at all; `fsck.fat` finds nothing new. One thing M7 got
 wrong showed only here: `INSTALL.EXE` keeps `RESOURCE.CFG` open for
