@@ -560,6 +560,13 @@ In CI, added in M8 (`tests/grdos.sh`):
   RUNDIRTY (a file open to write on A:, a buffer of A:'s dirty in DOS),
   with `--force`: INSERT, MOUNT and EJECT are refused, W2 stays in A:, and nothing
   (they, STATUS, the query through ASK) says the disk changed.
+- **VFDBENCH** (bench; the review's F3): a run on VFD's A: (2880
+  sectors, 2 passes); `/CALC`, the report for given counts, against
+  Python's arithmetic: a run across midnight (the tick count back to 0
+  after 1800B0h), 65535 passes of 65535 sectors in one tick and in
+  almost a day, no time at all; pass counts of 0, over 65535, not
+  digits, an extra operand, and a tick count over 32 bits refused
+  (status 1).
 
 On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where
 there is one): SHARE, the phantom A: (Q1), DIR, COPY and FC, the

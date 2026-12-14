@@ -24,7 +24,7 @@
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
 #   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
-#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty) and the tool vfdtrace, as .com files (default:
+#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty) and the tools vfdtrace and vfdbench, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -48,7 +48,7 @@ done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
-         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/vfdtrace.com"; do
+         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -308,7 +308,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace \
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace vfdbench \
          dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
@@ -3325,6 +3325,58 @@ done
 dd if=hd2.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "big host passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 rm -f part.img
+cd ..
+
+# ------------------------------------------------------------------
+# VFDBENCH (M8's measuring tool; the review's F3): a real run on VFD's
+# A:; /CALC's report for counts a run could meet, its arithmetic in 48
+# bits checked against Python's: a run that crosses midnight (the tick
+# count back to 0 after 1800B0h), 65535 passes of 65535 sectors in a
+# tick and in almost a day, no time at all; pass counts it refuses.
+
+bench_line() {  # sectors passes start stop: the line VFDBENCH prints
+    python3 - "$@" <<'EOS'
+import sys
+t, p, a, b = map(int, sys.argv[1:])
+e = (b - a) % 2**32
+if b < a:
+    e = (e + 0x1800B0) % 2**32
+e = e or 1
+ten = e * 100 // 182
+print("?: %d sectors, %d %s, %d ticks (%d.%d s), %d KB/s"
+      % (t, p, "pass" if p == 1 else "passes", e, ten // 10, ten % 10,
+         t * p * 91 // (10 * e)))
+EOS
+}
+calcs="2880:1:100:123 2880:1:1572992:16 65535:65535:0:1 65535:65535:0:1573039 1440:1:5:5 1:1:4294967295:0"
+mkdir -p bench
+{
+    printf '%s\n' 'vfd mount a: c:\images\disk1.img >c:\o1.txt' 'vfdbench a: 2 >c:\o2.txt' 'call rc 2'
+    n=3
+    for c in $calcs; do
+        printf '%s\n' "vfdbench /calc $(echo $c | tr : ' ') >c:\\o$n.txt" "call rc $n"
+        n=$((n + 1))
+    done
+    for bad in 'a: 0' 'a: 65536' 'a: 5x' 'a: 99999999999' 'a: 1 2' '/calc 1 1 0 4294967296'; do
+        printf '%s\n' "vfdbench $bad >c:\\o$n.txt" "call rc $n"
+        n=$((n + 1))
+    done
+} > bench/steps.txt
+bootc bench
+cd bench || exit 2
+rc 2 0
+says 2 "A: 2880 sectors, 2 passes, "
+n=3
+for c in $calcs; do
+    rc $n 0
+    says $n "$(bench_line $(echo $c | tr : ' '))"
+    n=$((n + 1))
+done
+for bad in 1 2 3 4 5 6; do
+    rc $n 1
+    says $n "usage: VFDBENCH"
+    n=$((n + 1))
+done
 cd ..
 
 # ------------------------------------------------------------------
