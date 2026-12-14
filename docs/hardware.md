@@ -6,6 +6,12 @@ there is one. Each step says what to record; put the results in the
 "Results" table at the end, and the answers to the open questions in
 design.md's table of open questions.
 
+**None of it has been done yet.** M8's software is done and verified
+in emulators; M8's acceptance, and the MVP's, need this procedure
+followed and its results recorded (the primary acceptance test, a
+Sierra multi-disk installer, is step 5). Until then neither is
+complete, in the issue's milestones or in any release's notes.
+
 Everything here is read-only for the host except the steps marked
 **writes**, which use working copies. Keep the originals elsewhere.
 
