@@ -9,6 +9,8 @@
 ;   W  open for writing (3D01h), then close
 ;   X  set its attributes to read-only (4301h, CX=1)
 ;   O  open for reading (3D00h), then close
+;   P  open for reading, read its first 100 bytes, close: DOS reads a
+;      part of a sector through one of its buffers, which keeps it
 ;   F  delete through an FCB (29h parse, 13h delete), as old programs do
 ;
 ; Build: nasm -f bin -o hostop.com hostop.asm
@@ -58,8 +60,22 @@
         je .attr
         cmp al, 'F'
         je .fcb
+        cmp al, 'P'
+        je .part
         mov ax, 3D00h
         jmp .open
+.part:  mov ax, 3D00h
+        int 21h
+        jc .res
+        mov bx, ax
+        mov dx, pbuf
+        mov cx, 100
+        mov ah, 3Fh
+        int 21h
+        jc .res
+        mov ah, 3Eh
+        int 21h
+        jmp .res
 .del:   mov ah, 41h
         int 21h
         jmp .res
@@ -144,3 +160,4 @@ p2:     dw 0
 s_ok:   db 'ok', 13, 10, '$'
 s_err:  db 'error '
 num:    db '00', 13, 10, '$'
+pbuf:

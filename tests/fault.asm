@@ -40,6 +40,14 @@
 ;        ignored, then is done as usual
 ;  4096  the DOS version (INT 21h AH=30h) is 5.00 (BH FFh): a version VFD
 ;        has not been tested on
+;  8192  setting a file's date and time (INT 21h AX=5701h) fails with
+;        "access denied" (5) without DOS seeing it, until FAULT is run
+;        again without it
+; 16384  an open (AH=3Dh) made while another PSP is set (as VFD's safe
+;        point opens an image for the resident copy) first reads 100
+;        bytes of the file through DOS, from offset 1024, as an
+;        on-access virus scanner does: DOS keeps that sector in one of
+;        its buffers
 ;
 ; Always: the flags each INT 21h AH=0Bh call arrives with are recorded,
 ; and counted; INT 2Fh AX=D701h returns them in BX, the count in CX.
@@ -57,6 +65,8 @@ old13:  dd 0
 mode:   dw 0
 inpsp:  db 0                            ; 1: between AH=50h calls
 armed:  db 0                            ; 2048: an open was seen
+scan:   db 0                            ; 16384: scanning now
+sbuf:   times 100 db 0
 lastfl: dw 0                            ; flags of the last AH=0Bh call
 count0b: dw 0
 devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
@@ -112,7 +122,13 @@ int21:  pushf                           ; the flags as they came
         popf
         jmp .chain
 .nrec:  popf
-        cmp ah, 30h                     ; 4096: DOS 5.00 (MS-DOS's OEM)
+        cmp ax, 5701h                   ; 8192: no date and time set
+        jne .ver
+        test word [cs:mode], 8192
+        jz .ver
+        mov ax, 5
+        jmp .cf
+.ver:   cmp ah, 30h                     ; 4096: DOS 5.00 (MS-DOS's OEM)
         jne .psp
         test word [cs:mode], 4096
         jz .psp
@@ -128,6 +144,7 @@ int21:  pushf                           ; the flags as they came
         jne .cl
         cmp byte [cs:inpsp], 0
         je .open
+        call scanit
         test word [cs:mode], 2048
         jz .open
         mov byte [cs:armed], 1
@@ -213,6 +230,44 @@ int21:  pushf                           ; the flags as they came
         pop bp
         iret
 .chain: jmp far [cs:old21]
+
+; scanit: for 16384, the file DS:DX opened, 100 bytes read from 1024,
+; closed
+; (any error ignored); all registers kept
+scanit: test word [cs:mode], 16384
+        jz .r
+        cmp byte [cs:scan], 0
+        jne .r
+        mov byte [cs:scan], 1
+        push ax
+        push bx
+        push cx
+        push dx
+        push ds
+        mov ax, 3D40h                   ; deny none: a sharing conflict
+        int 21h                         ; (VFD's own second open, its
+                                        ; check) is an error, not INT 24h
+        jc .done
+        mov bx, ax
+        mov ax, 4200h                   ; from offset 1024: a sector
+        xor cx, cx                      ; VFD's checks do not read
+        mov dx, 1024                    ; through DOS (they read each
+        int 21h                         ; extent's first)
+        push cs
+        pop ds
+        mov dx, sbuf
+        mov cx, 100
+        mov ah, 3Fh
+        int 21h
+        mov ah, 3Eh
+        int 21h
+.done:  pop ds
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        mov byte [cs:scan], 0
+.r:     ret
 
 ; crit: raise a critical error, a read fault on drive C:, AH = its
 ; flags; AL = the answer

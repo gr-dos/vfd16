@@ -33,7 +33,7 @@ issue asks for:
 `VFD.COM` is an 8086 `.COM` program, assembled with NASM. It needs DOS
 3.10 or later, and **SHARE**, and has been tested on GR-DOS (MS-DOS
 4.00), on an emulated 8086 too. The first `MOUNT` leaves it resident
-(12,064 bytes) as a block device with two units:
+(13,968 bytes) as a block device with two units:
 
     VFD MOUNT A: C:\IMAGES\KQ4         list a directory's images for the
                                         chooser, and put in the first
@@ -107,16 +107,22 @@ the drive to the image in it, so that nothing meant for one disk lands
 on the next, and refuses the change, keeping the disk in, while a file
 is open on the drive to write (`STATUS` says "A: kept its disk: files
 are open for writing on the drive"). A written image gets the date and
-time it was taken out.
+time it was taken out; if DOS will not set them, the change still
+happens (what was written is on the disk), and VFD says so: `EJECT`,
+`MOUNT` and `UNLOAD` with status 2, `INSERT` and `STATUS` for a change
+made by an insertion.
 
 Writable mounts are allowed only where VFD can be sure that nothing
 else holds a copy of the image's sectors (design.md, D11): DOS 4.00 (as
 tested; other versions are refused), the host drive served by IO.SYS's
 own driver (not one a cache, compressor or disk manager has put in its
 place; checked again before every write: if one appears, writes fail
-with "write protect" and `STATUS` says why), SHARE, and an image file
-that is not read-only. Caches that hook INT 13h, below IO.SYS, are
-fine.
+with "write protect" and `STATUS` says why), SHARE, an image file
+that is not read-only, and a host disk with no cross-linked files: VFD
+checks that no other file or directory shares the image's clusters
+(it reads the disk's FAT and every directory, at each `--rw` mount and
+disk change; run CHKDSK if it refuses). Caches that hook INT 13h,
+below IO.SYS, are fine.
 
 ### The chooser
 

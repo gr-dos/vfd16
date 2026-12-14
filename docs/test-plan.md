@@ -391,7 +391,7 @@ modes 0, 2; 43 rows (EGA).
 
 ### M7: read-write (in CI now)
 
-`tests/grdos.sh`, four boots on scratch images (`C:\RW`, `C:\RWD`, and
+`tests/grdos.sh`, five boots on scratch images (`C:\RW`, `C:\RWD`, and
 FRAG.IMG), with `BUFFERS=60` so that DOS's buffers would keep image
 sectors if MOUNT did not drop them:
 
@@ -416,7 +416,21 @@ sectors if MOUNT did not drop them:
   - WFAIL: every host disk write failing (INT 13h AH=03h): the
     critical error is A:'s, the writes fail;
   - NW mounted `--rw` and ejected unwritten;
-  - W1, ejected, copied through DOS (S5).
+  - PWRITE, calling A:'s driver itself, with one host sector made bad
+    (the BIOS writes the sectors before it and fails): a write inside
+    one of W1's extents, one whose second host request (in FRAG's
+    second extent) fails, and the same on C:'s own driver: VFD's count
+    is the requests done and what IO.SYS says of the failed one (on
+    GR-DOS none, as on C:), and the host has exactly the sectors the
+    BIOS wrote, never fewer than the count;
+  - W1 put in by INSERT into a `--rw` drive: BUFS finds no buffer of
+    DOS's holding a sector of W1 (S5 at an insertion), and a file
+    written to it reads back;
+  - STACKS: each of VFD's stacks kept 128 bytes it never used, after
+    all of the above (DIRTY's buffer written from inside the safe
+    point, WFAIL's critical errors, INT 26h across extents);
+  - W1, ejected, copied through DOS (S5), first read in part through
+    DOS (HOSTOP P), so that BUFS shows it sees such a buffer (1).
   
   Then on the host: W1's files are an mtools reference's (the same
   changes made with mtools), DIRTY's file is there under the name only
@@ -426,11 +440,33 @@ sectors if MOUNT did not drop them:
   NW, RO and the read-only images are byte-identical, NW's date
   unchanged and W1's changed; every image's length and clusters on C:
   unchanged; the copy of W1 made through DOS is W1.
-- **`rwconf`** (the supported configuration's checks): S1, FAULT making
+- **`rwxl`** (S6): XLINK cross-links copies of images on C: with
+  other files: XA's third cluster is the first of a file three
+  directories down, XB's chain runs on from another file's last
+  cluster. `--rw` MOUNT refused for both ("cross-linked: run CHKDSK"),
+  read-only MOUNT of XA allowed; XC, clean, mounted `--rw` and written;
+  an insertion of XB into the `--rw` drive refused, the drive left
+  empty and STATUS saying why; XC back in. On the host: XA, XB and the
+  files cross-linked with them unchanged, XC has its file and passes
+  `fsck.fat`.
+- **`rwconf`** (the supported configuration's checks): S2 first, before
+  VFD is installed: DRVSTUB's layer in every DPB on IO.SYS's driver,
+  the first one's too: `--rw` refused. S1, FAULT making
   DOS say 5.00: `--rw` refused, a read-only MOUNT not; S2, DRVSTUB's
   forwarding layer in C:'s DPB: `--rw` refused; put there after a
   `--rw` MOUNT: a write gets write protect, reads go on through it,
-  STATUS says why; taken away: writes work again.
+  STATUS says why; taken away: writes work again. FAULT 8192, DOS
+  refusing to set a file's date and time: EJECT of a written image
+  goes on, says so, status 2, and the image can be mounted again; an
+  insertion goes on, INSERT (status 2) and STATUS say so; the images
+  have what was written and their old dates. Counts: DRVSTUB failing
+  reads of a FRAG host request, the driver's count 3 (fewer than
+  asked): PWRITE R gets 3; left as asked: 0; more than asked: 0; the
+  second of two requests failing: the first's sectors and 3. S5 at an
+  insertion: FAULT 16384 reads the image through DOS as the safe
+  point opens it (an on-access scanner): after a read-only drive's
+  insertion BUFS finds that sector in DOS's buffers, after a `--rw`
+  drive's none.
 - **`rwcache`** (S3): WBCACHE, a write-back INT 13h cache built for the
   test, below IO.SYS: VFD's writes to W1 and DOS's to C: held in it,
   read back through it by VFD and DOS; MOUNT again verifies W1 through
@@ -438,7 +474,11 @@ sectors if MOUNT did not drop them:
   end, W1 and C: on the host have everything, `fsck.fat` clean.
 - **`rwboot`**: the `rw` boot's disk booted again: W1 has what was
   written (a reboot); B: mounted `--rw` on a directory: the chooser's
-  bottom line says read-write; D2 chosen takes a file, D1 unchanged.
+  bottom line says read-write; D2 chosen takes a file, D1 unchanged;
+  STACKS: the chooser's stack was used, and 128 bytes of each kept.
+- **`excl`** (M4's boot), VFDX NEST: a read of B: made from INT 13h
+  inside VFD's own request gets "not ready" (8102h), and the first
+  read's sector is right.
 
 Each safeguard was checked against a mutant, a VFD with it taken out,
 which these boots fail: no check for files open to write before a
@@ -454,6 +494,22 @@ DOS saved there: both hang); the hand-over without the owner changed
 by design: without the AH=0Dh right after MOUNT's verify, MOUNT's
 later one (after the resident copy's open) still invalidates DOS's
 buffers before the first write (S5).
+
+The review of M7 added these, each checked against its mutant as well:
+no reset after an insertion's checks (rwconf's BUFS finds the
+scanner's sector; without the scanner it survived, since the
+insertion's earlier reset, before the open, drops what was there
+before, and the checks' own reads through DOS are of whole sectors,
+which DOS 4 reads directly, dropping a buffer of the same sector: the
+scanner reads from offset 1024, a sector the checks read only through
+the host driver); no cross-link check (rwxl's `--rw`
+mounts and insertion go ahead); one stack for the driver and the safe
+point; a request taken while one is served (NEST); the failed
+request's count dropped (rwconf's 3 and the first request's sectors
+not counted); the driver's count believed when it is as asked
+(rwconf's 0s); a date that could not be set not reported, by EJECT and
+by an insertion; IO.SYS's driver taken from the first DPB (rwconf's
+first `--rw` MOUNT goes ahead).
 
 Not tested here: the scratch-file diagnostic (left for M8, where real
 caches and disk managers are evaluated on hardware); a freely

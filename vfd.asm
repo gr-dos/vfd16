@@ -93,6 +93,7 @@
 MAXEXT  equ 64                  ; most extents an image may have
 NSLOT   equ 2                   ; drives VFD serves
 MPX_ID  equ 0D6h                ; INT 2Fh multiplex number
+STKFILL equ 0A5h                ; what VFD's stacks start filled with
 KBMAX   equ 32                  ; keys typed ahead the chooser keeps
 MAXCAT  equ 64                  ; most images the chooser lists
 CATDIRSZ equ 68                 ; the directory's full name, and its 0
@@ -125,7 +126,10 @@ struc S
 .bpb:       resb 26             ; the image's BPB, as BUILD BPB returns it
 .imgpath:   resb 128
 .wrote:     resb 1              ; 1: written since it went in (its date
-            resb 1              ; and time are set when it comes out)
+                                ; and time are set when it comes out)
+.stamperr:  resb 1              ; the DOS error setting them failed with,
+                                ; for the image the last insertion took
+                                ; out (0: none; STATUS reports it)
 .mend:
 .order:     resb 1              ; 0: free; else 1, 2: the order attached
 .oldnumio:  resb 1              ; the number of block drives before
@@ -164,6 +168,9 @@ E_FLUSH    equ 21               ; DOS's buffers could not be written to it
 E_DOSVER   equ 22               ; --rw: not a DOS version VFD has tested
 E_DRIVER   equ 23               ; --rw: the host not on IO.SYS's driver
 E_NORW     equ 24               ; --rw: the image will not open read/write
+E_XLINK    equ 25               ; --rw: another file shares its clusters
+E_VOLCHK   equ 26               ; --rw: the host's directories cannot be
+                                ; walked to check that
 
         jmp main
 
@@ -208,15 +215,13 @@ drvbusy:  db 0                  ; 1: VFD's driver is serving a request
 pslot:    dw 0                  ; the slot ppath is for
 ppath:    times 128 db 0        ; the image to insert (INSERT, the chooser)
 rcrit:    db 0                  ; a critical error in the safe point
-iosysdrv: dd 0                  ; IO.SYS's block driver (the first DPB's
-                                ; when VFD was installed)
-nestsp:   dw 0                  ; the safe point's stack, at its last
-                                ; DOS call (int21)
-NESTGAP   equ 128               ; below nestsp, what DOS keeps on the
-                                ; caller's stack during that call: the
-                                ; caller's registers (18 bytes, put back
-                                ; on return), and INT 24h's frame and
-                                ; handler, run there
+iosysdrv: dd 0                  ; IO.SYS's block driver: the last block
+                                ; device in DOS's device chain, in
+                                ; IO.SYS's segment (find_iosys), or 0
+firstdrv: dd 0                  ; the first DPB's driver when VFD was
+                                ; installed (phantom: VFD's DPB may be
+                                ; first later)
+curreq:   dd 0                  ; the request the driver is serving
 iocmd:    db 4                  ; img_io's: INPUT (4), OUTPUT (8), OUTPUT
                                 ; with verify (9)
 sfsize:   dw 0                  ; an SFT entry's size (DOS 3, 4: check_dos)
@@ -324,16 +329,21 @@ sizes:    db ' 160K', ' 180K', ' 320K', ' 360K', ' 720K', ' 1.2M', '1.44M', '2.8
 ;         insertion going in now (any drive), bit 3 the driver busy;
 ;         BH = why its last insertion was refused (E_, 0 none); CX = the
 ;         insertions carried out so far (any drive).
+;   AL=4  stacks: AL=0; BX, CX, DX = the bytes of the driver's, the safe
+;         point's and the chooser's stacks never used so far (for the
+;         tests: 0, one has been filled).
 
 int2f:  pushf
         cmp ah, MPX_ID
         jne .chain
-        cmp al, 3
+        cmp al, 4
         ja .chain
         popf
         push di
         push es
         cld
+        cmp al, 4
+        je .stacks
         cmp al, 0
         jne .slot
         pop es
@@ -382,6 +392,23 @@ int2f:  pushf
         call cancel
         mov al, 0
         jmp .ret
+.stacks:
+        push si
+        mov si, drvstack
+        mov di, stacktop
+        call stack_unused
+        mov bx, ax
+        mov si, spstack
+        mov di, spstacktop
+        call stack_unused
+        mov cx, ax
+        mov si, chstack
+        mov di, chstacktop
+        call stack_unused
+        mov dx, ax
+        pop si
+        mov al, 0
+        jmp .ret
 .insert:
         push bx
         push cx
@@ -416,6 +443,20 @@ int2f:  pushf
 .ret:   pop es
         pop di
         iret
+
+; stack_unused: AX = the bytes from CS:SI up to CS:DI still STKFILL (a
+; stack's never used, from its bottom).  SI destroyed.
+stack_unused:
+        mov ax, si
+.l:     cmp si, di
+        jae .e
+        cmp byte [cs:si], STKFILL
+        jne .e
+        inc si
+        jmp .l
+.e:     sub si, ax
+        mov ax, si
+        ret
 
 ; cancel: drop slot DI's (ES = CS) pending insertion, keeping work and
 ; pslot in step; interrupts off meanwhile
@@ -1310,18 +1351,7 @@ m_chelpw: db ' read-write ', 0CDh, ' ', 18h, 19h, ' Enter Esc ', 0
 ; the caller's.  DOS gets the caller's registers and flags, as they were.
 
 int21:  pushf
-        cmp byte [cs:inwork], 0         ; the safe point's own DOS call
-        je .notsp                       ; (on VFD's stack): where its
-        push ax                         ; stack ends, for VFD's driver
-        push bx                         ; if DOS calls it (a dirty buffer
-        mov ax, ss                      ; of a --rw drive written)
-        mov bx, cs
-        cmp ax, bx
-        pop bx
-        pop ax
-        jne .notsp
-        mov [cs:nestsp], sp
-.notsp: cmp byte [cs:work], 0
+        cmp byte [cs:work], 0
         jne .maybe
 .chain: popf
         jmp far [cs:old21]
@@ -1349,11 +1379,9 @@ safepoint:
         mov byte [cs:inwork], 1
         mov [cs:spss], ss
         mov [cs:spsp], sp
-        push cs                         ; the driver's stack: the driver
-        pop ss                          ; is not busy (above); if DOS
-        mov sp, stacktop                ; calls it inside (AH=0Dh, a
-        mov [cs:nestsp], sp             ; --rw drive's dirty buffer), it
-                                        ; runs below (int21, interrupt)
+        push cs                         ; its own stack (see stacktop)
+        pop ss
+        mov sp, spstacktop
         sti
         push ax
         push bx
@@ -1468,6 +1496,7 @@ rint24: mov byte [cs:rcrit], 1
 insert:
         push cs
         pop es
+        mov byte [bp + S.stamperr], 0
         mov di, bp
         call cancel
         call retry_leaks
@@ -1492,10 +1521,12 @@ insert:
         mov al, E_FLUSH
         cmp byte [rcrit], 0
         jne .kept
-        cmp byte [bp + S.wrote], 0      ; written: its date and time now
-        je .out
-        mov bx, [bp + S.imghandle]
-        call stamp
+        cmp byte [bp + S.wrote], 0      ; written: its date and time now;
+        je .out                         ; if DOS will not set them, the
+        mov bx, [bp + S.imghandle]      ; change goes on (the image is
+        call stamp                      ; written: only its date is old),
+        jnc .out                        ; and STATUS says so
+        mov [bp + S.stamperr], al
 .out:   cli
         mov byte [bp + S.mounted], 0
         mov byte [bp + S.changed], 1
@@ -1531,6 +1562,14 @@ insert:
         mov al, E_CRIT
         cmp byte [rcrit], 0
         jne .refclose
+        cmp byte [bp + S.rw], 0         ; --rw: DOS's buffers dropped
+        je .commit                      ; again, as MOUNT does after its
+        mov ah, 0Dh                     ; verify: the checks above read
+        int 21h                         ; image sectors through DOS, and
+        mov al, E_CRIT                  ; none may stay in a buffer once
+        cmp byte [rcrit], 0             ; VFD can write them (D11 S5)
+        jne .refclose
+.commit:
         mov byte [bp + S.reason], 0
         mov ax, [handle]
         cli
@@ -1735,20 +1774,29 @@ strategy:
         mov [cs:reqptr + 2], es
         retf
 
+; The driver is not reentrant: a request that comes while it serves one
+; (from an interrupt handler's DOS call, or INT 25h, 26h) is refused,
+; "not ready", on its caller's stack, and the one in progress goes on
+; (curreq, not reqptr, which the second request's strategy call
+; changed).  It may run inside the safe point (whose DOS calls may
+; write a --rw drive's buffers), on its own stack (see stacktop).
+
 interrupt:
         pushf
         cli
+        cmp byte [cs:drvbusy], 0
+        jne .again
         mov byte [cs:drvbusy], 1        ; no safe point inside a request
         mov [cs:savess], ss
         mov [cs:savesp], sp
         push cs
         pop ss
         mov sp, stacktop
-        cmp byte [cs:inwork], 0         ; called from inside the safe
-        je .stk                         ; point (its AH=0Dh): on the same
-        mov sp, [cs:nestsp]             ; stack, below what it uses: and
-        sub sp, NESTGAP                 ; below what DOS keeps there
-.stk:   sti
+        push word [cs:reqptr]
+        pop word [cs:curreq]
+        push word [cs:reqptr + 2]
+        pop word [cs:curreq + 2]
+        sti
         push ax
         push bx
         push cx
@@ -1761,7 +1809,7 @@ interrupt:
         cld
         push cs
         pop ds
-        les bx, [reqptr]
+        les bx, [curreq]
         mov ax, 8101h                   ; unknown unit
         mov bp, slots
 %if NSLOT != 2
@@ -1895,13 +1943,13 @@ interrupt:
         call img_io
         mov byte [iocmd], 4             ; a write's command never outlives
                                         ; it: the checks read with host_read
-        les bx, [reqptr]
+        les bx, [curreq]
         mov [es:bx + 12h], cx
         mov ah, 81h
         jc .done
         mov ax, 0100h
 
-.done:  les bx, [reqptr]
+.done:  les bx, [curreq]
         mov [es:bx + 3], ax
         pop es
         pop ds
@@ -1916,6 +1964,14 @@ interrupt:
         mov ss, [cs:savess]
         mov sp, [cs:savesp]
         mov byte [cs:drvbusy], 0
+        popf
+        retf
+.again: push ds
+        push bx
+        lds bx, [cs:reqptr]
+        mov word [bx + 3], 8102h        ; done, error: not ready
+        pop bx
+        pop ds
         popf
         retf
 
@@ -1944,7 +2000,9 @@ host_ours:
 ; takes them from ES:DI).  DS = SS = CS.  Returns CX = sectors done; CF
 ; and AL = device error code on failure.  Destroys AX, BX, DX, SI, DI,
 ; ES.  A write that fails part way leaves the sectors before it written:
-; the count says how many.
+; the count says how many, those of the host requests done and of the
+; one that failed as far as the host driver vouches for (host_read), so
+; it never says more than were done.
 
 img_read:
         mov byte [iocmd], 4
@@ -1992,7 +2050,7 @@ img_io:
         and di, 0Fh
         pop cx
         call host_read
-        jc .err
+        jc .herr
         add [rd_done], cx
         add [rd_sec], cx
         sub [rd_left], cx
@@ -2006,6 +2064,8 @@ img_io:
 .ok:    mov cx, [rd_done]
         clc
         ret
+.herr:  add [rd_done], cx                ; the failed request's done
+        jmp .err
 .nf:    mov al, 8                       ; sector not found
 .err:   mov cx, [rd_done]
         stc
@@ -2014,9 +2074,13 @@ img_io:
 ; ----------------------------------------------------------------------
 ; host_read: read (iocmd: or write) CX sectors from host sector DX:AX to
 ; ES:DI by calling the host drive (slot BP's) device driver, looked up in
-; its DPB now.  DS = SS = CS.  CF and AL = error code on failure (fewer
-; sectors done than asked: read fault, write fault).  Preserves BX, CX,
-; DX, SI, DI, BP, ES.
+; its DPB now.  DS = SS = CS.  CF and AL = error code on failure (the
+; driver's; or fewer sectors done than asked with no error: read fault,
+; write fault), and CX = the sectors done as far as the driver vouches
+; for: the count it returned if fewer than asked; else 0, since a driver
+; that fails may leave the count it was given as it was, and one that
+; says more than asked cannot be believed.  Preserves BX, DX, SI, DI,
+; BP, ES (and CX, on success).
 
 host_read:
         push bx
@@ -2057,8 +2121,11 @@ host_read:
         mov [hostpkt + 14h], ax
         jmp .call
 .huge:  test word [es:si + 4], 2        ; 32-bit sector numbers
-        jz .nf
-        mov word [hostpkt + 14h], 0FFFFh
+        jnz .big
+        mov word [hostpkt + 3], 8008h   ; sector not found, nothing done
+        mov word [hostpkt + 12h], 0
+        jmp .back
+.big:   mov word [hostpkt + 14h], 0FFFFh
 .call:  push ds
         push cs
         pop es
@@ -2066,36 +2133,29 @@ host_read:
         call far [cs:hstrat]
         call far [cs:hintr]
         pop ds
-        mov ax, [hostpkt + 3]
-        test ah, 80h
-        jnz .fail
-        pop es
+.back:  pop es
         pop bp
         pop di
         pop si
         pop dx
         pop cx
         pop bx
-        mov ax, [hostpkt + 12h]
-        cmp ax, cx
+        mov ax, [hostpkt + 3]
+        test ah, 80h
+        jnz .fail
+        cmp [hostpkt + 12h], cx
         jne .short
         clc
         ret
 .short: mov al, 0Bh                     ; read fault
         cmp byte [iocmd], 4
-        je .sh
+        je .fail
         mov al, 0Ah                     ; write fault
-.sh:    stc
-        ret
-.nf:    mov al, 8
-.fail:  pop es
-        pop bp
-        pop di
-        pop si
-        pop dx
-        pop cx
-        pop bx
-        stc
+.fail:  cmp [hostpkt + 12h], cx
+        mov cx, [hostpkt + 12h]
+        jb .done                        ; fewer than asked: believed
+        xor cx, cx
+.done:  stc
         ret
 
 ; ----------------------------------------------------------------------
@@ -2191,7 +2251,11 @@ examine:
         je .fatw
         xor ah, ah
 .fatw:  mov [fatsecs], ax
-        jmp find_extents
+        call find_extents
+        jc .ret
+        cmp byte [bp + S.rw], 0         ; --rw: its clusters its own
+        je .ret                         ; (CF clear)
+        jmp xlink_check
 .dosver:
         mov al, E_DOSVER
 .err:   stc
@@ -2642,6 +2706,270 @@ spotcheck:
         stc
         ret
 
+; ----------------------------------------------------------------------
+; xlink_check: --rw only (design.md, D11, "Clusters of its own"): no
+; other file or directory on the host volume shares a cluster with the
+; image open as handle, whose chain find_extents has checked (slot BP's
+; extents).  D9's deny-all handle protects the file, not its clusters:
+; on a cross-linked volume another file's chain can run into them, and
+; VFD's writes would change that file.  Read through the host driver,
+; as the FAT is (DOS's buffers are written first: MOUNT and insert do):
+;   - the FAT, every entry, every copy the same: exactly as many point
+;     into the image's clusters as its own chain has links (one fewer
+;     than its clusters), and none at its first;
+;   - every directory, from the root down: no entry in use, a file's
+;     or a directory's, starts in the image's clusters, but the image's
+;     own, once.
+; Every chain starts in a directory entry and goes on through FAT
+; entries, so no other can reach the image's clusters.  A lost chain
+; (no entry) running into them shows in the count.  CF and AL = E_XLINK
+; if a cluster is shared, E_VOLCHK if the directories cannot be walked
+; (a damaged chain or entry, nested deeper than DIRDEPTH, more
+; directory clusters than the volume has), or fat_next's E_ code.
+
+xlink_check:
+        mov ax, [bp + S.imgsecs]        ; the chain's links: its clusters,
+        xor dx, dx                      ; less one
+        div word [spc]
+        test dx, dx
+        jz .n
+        inc ax
+.n:     dec ax
+        mov [xl_links], ax
+        mov word [xl_cnt], 0
+        mov ax, 2                       ; every cluster's FAT entry
+.fat:   cmp ax, [maxclus]
+        ja .fatend
+        push ax
+        call fat_next
+        jc .faterr
+        cmp ax, 2                       ; free, reserved, bad, the end
+        jb .fnext
+        cmp ax, [maxclus]
+        ja .fnext
+        cmp ax, [firclus]               ; nothing leads to its first
+        je .sharedp
+        call in_image
+        jnc .fnext
+        inc word [xl_cnt]
+.fnext: pop ax
+        inc ax
+        jmp .fat
+.faterr:
+        pop bx
+        stc
+        ret
+.sharedp:
+        pop ax
+.shared:
+        mov al, E_XLINK
+        stc
+        ret
+.fatend:
+        mov ax, [xl_cnt]
+        cmp ax, [xl_links]
+        jne .shared
+
+        les si, [bp + S.hostdpb]        ; the root directory (DOS 4's DPB,
+        mov ax, [es:si + 11h]           ; as --rw requires): its first
+        mov [xl_root], ax               ; sector, and its sectors
+        mov ax, [es:si + 9]
+        add ax, 15
+        mov cl, 4
+        shr ax, cl
+        mov [xl_rootn], ax
+        mov word [xl_own], 0
+        mov word [xl_dirs], 0
+        mov di, dirstk                  ; the walk: a frame a directory
+        mov [dirsp], di                 ; (cluster, 0 the root; sector in
+        xor ax, ax                      ; it; entry in the sector)
+        mov [di], ax
+        mov [di + 2], ax
+        mov [di + 4], ax
+.sector:
+        call dir_sector                 ; the frame's sector to dirbuf
+        jnc .entry
+        test al, al
+        jnz .err                        ; AL = E_
+.up:    mov di, [dirsp]                 ; the directory's end: back to
+        cmp di, dirstk                  ; its parent, whose sector is
+        je .walked                      ; read again
+        sub di, 6
+        mov [dirsp], di
+        jmp .sector
+.entry: mov di, [dirsp]
+        mov si, [di + 4]
+        cmp si, 16
+        jb .ent
+        mov word [di + 4], 0            ; the next sector
+        inc word [di + 2]
+        jmp .sector
+.ent:   inc word [di + 4]
+        mov cl, 5
+        shl si, cl
+        add si, dirbuf
+        mov al, [si]
+        test al, al                     ; the directory's end
+        jz .up
+        cmp al, 0E5h                    ; deleted
+        je .entry
+        cmp al, '.'                     ; . and ..
+        je .entry
+        mov al, [si + 0Bh]
+        cmp al, 0Fh                     ; a long name's part
+        je .entry
+        test al, 08h                    ; the volume label
+        jnz .entry
+        mov ax, [si + 1Ah]              ; its first cluster
+        test ax, ax
+        jnz .clus
+        test byte [si + 0Bh], 10h       ; an empty file; a directory
+        jz .entry                       ; always has one
+        jmp .bad
+.clus:  cmp ax, 2
+        jb .bad
+        cmp ax, [maxclus]
+        ja .bad
+        call in_image
+        jnc .other
+        cmp ax, [firclus]               ; the image's own entry, once,
+        jne .shared                     ; a file's
+        test byte [si + 0Bh], 10h
+        jnz .shared
+        inc word [xl_own]
+        cmp word [xl_own], 1
+        ja .shared
+        jmp .entry
+.other: test byte [si + 0Bh], 10h       ; a directory: walked now
+        jz .entry
+        mov di, [dirsp]
+        add di, 6
+        cmp di, dirstk + DIRDEPTH * 6
+        jae .bad
+        mov [dirsp], di
+        mov [di], ax
+        mov word [di + 2], 0
+        mov word [di + 4], 0
+        call dir_count
+        jc .bad
+        jmp .sector
+.walked:
+        cmp word [xl_own], 1            ; the image's entry was seen
+        jne .bad
+        clc
+        ret
+.bad:   mov al, E_VOLCHK
+.err:   stc
+        ret
+
+; dir_sector: the sector of the walk's frame (dirsp) read into dirbuf;
+; a subdirectory's next cluster taken when one is done.  CF at the
+; directory's last sector, with AL = 0; or AL = an E_ code.
+dir_sector:
+        mov di, [dirsp]
+        mov ax, [di]
+        test ax, ax
+        jnz .sub
+        mov ax, [di + 2]                ; the root: its sectors
+        cmp ax, [xl_rootn]
+        jae .end
+        add ax, [xl_root]
+        xor dx, dx
+        jmp .read
+.sub:   mov ax, [di + 2]
+        cmp ax, [spc]
+        jb .in
+        mov ax, [di]                    ; the next cluster
+        call fat_next
+        jc .err
+        cmp ax, 0FFF8h
+        jae .end
+        cmp ax, 2
+        jb .bad
+        cmp ax, [maxclus]
+        ja .bad
+        mov di, [dirsp]
+        mov [di], ax
+        mov word [di + 2], 0
+        call dir_count
+        jc .bad
+.in:    mov ax, [di]                    ; firstsec + (cluster - 2) << shift
+        sub ax, 2                       ; + the sector in it
+        xor dx, dx
+        mov cl, [shift]
+        xor ch, ch
+        jcxz .ns
+.sh:    shl ax, 1
+        rcl dx, 1
+        loop .sh
+.ns:    add ax, [firstsec]
+        adc dx, 0
+        add ax, [di + 2]
+        adc dx, 0
+.read:  mov cx, 1
+        push cs
+        pop es
+        mov di, dirbuf
+        call host_read
+        jnc .r
+.bad:   mov al, E_VOLCHK
+.err:   stc
+        ret
+.end:   xor al, al
+        stc
+.r:     ret
+
+; dir_count: one more directory cluster walked; CF if there are more
+; than the volume has clusters (a loop).  DI kept.
+dir_count:
+        inc word [xl_dirs]
+        mov ax, [maxclus]
+        cmp ax, [xl_dirs]               ; CF: maxclus < dirs
+        ret
+
+; in_image: CF if cluster AX is one of the image's (its first sector in
+; one of slot BP's extents).  Registers kept.
+in_image:
+        push ax
+        push bx
+        push cx
+        push dx
+        push si
+        push di
+        sub ax, 2
+        xor dx, dx
+        mov cl, [shift]
+        xor ch, ch
+        jcxz .ns
+.sh:    shl ax, 1
+        rcl dx, 1
+        loop .sh
+.ns:    add ax, [firstsec]
+        adc dx, 0
+        lea si, [bp + S.extents]
+        mov cx, [bp + S.nextent]
+.l:     jcxz .no
+        mov bx, ax
+        mov di, dx
+        sub bx, [si]
+        sbb di, [si + 2]
+        jnz .nx                         ; before it, or 64K or more past
+        cmp bx, [si + 4]
+        jb .yes
+.nx:    add si, 6
+        dec cx
+        jmp .l
+.yes:   stc
+        jmp .r
+.no:    clc
+.r:     pop di
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        pop ax
+        ret
+
 ; the standard formats, as BPBs: the sizes an image may have
 %macro fmt 9
         dw 512
@@ -2666,16 +2994,35 @@ formats:
 
 buf0:     times 512 db 0            ; the first FAT, the boot sector
 buf1:     times 512 db 0            ; the other FATs; the spot check
+dirbuf:   times 512 db 0            ; xlink_check's directory sector
+DIRDEPTH  equ 32                    ; its directories in one another (a
+                                    ; DOS path, 64 characters, has fewer)
+dirstk:   times DIRDEPTH * 6 db 0   ; and the walk's frames
+dirsp:    dw 0
+xl_links: dw 0
+xl_cnt:   dw 0
+xl_own:   dw 0
+xl_dirs:  dw 0
+xl_root:  dw 0
+xl_rootn: dw 0
 chbuf:    times CWID * CHGT * 2 db 0    ; the screen under the chooser
-          align 2
-          times 512 db 0            ; the chooser's stack (interrupts
-                                    ; nest on it while it waits)
-chstacktop:
 
+; VFD's three stacks, each its own: the chooser's, the safe point's and
+; the driver's.  Each runs on its own only, so none depends on what DOS
+; or a hook keeps on another: the driver may run inside the safe point
+; (a --rw drive's buffers written by its DOS calls), and on its own
+; stack it never meets what DOS and INT 24h keep on the safe point's.
+; The driver's holds the host driver (IO.SYS), INT 13h and its hooks,
+; and hardware interrupts under it; the safe point's every INT 21h hook
+; above VFD, DOS's saved registers and a critical error's INT 24h.
+; Each starts filled with STKFILL, and INT 2Fh AL=4 says how much of
+; each was never used, for the tests (stack_unused).
           align 2
-          times 768 db 0                ; the driver's stack, and the safe
-                                        ; point's, with the driver nested
-                                        ; under it (a --rw flush)
+chstack:  times 512 db STKFILL      ; the chooser's (interrupts nest on
+chstacktop:                         ; it while it waits)
+spstack:  times 512 db STKFILL      ; the safe point's
+spstacktop:
+drvstack: times 768 db STKFILL      ; the driver's
 stacktop:
 resident_end:
 
@@ -2802,7 +3149,15 @@ fail:   push dx
         mov al, 2
         jmp exit
 
-exit:   mov cx, [actseg]                ; a VFD command no longer runs
+exit:   cmp byte [stmperr], 0           ; an image's date not set: said,
+        je .st                          ; and status 2 at least
+        push ax
+        call stamp_line
+        pop ax
+        cmp al, 2
+        jae .st
+        mov al, 2
+.st:    mov cx, [actseg]                ; a VFD command no longer runs
         jcxz .x
         mov es, cx
         mov byte [es:cliact], 0
@@ -2896,6 +3251,43 @@ guard:  mov byte [criterr], 0
         mov dx, int24
         mov ax, 2524h
         int 21h
+        ret
+
+; find_iosys: DX:AX = IO.SYS's own block driver (D11 S2), from DOS's
+; chain of device drivers, which no DPB can change: the last block
+; device in it (CONFIG.SYS's drivers come before IO.SYS's own, which
+; end the chain), if it is in IO.SYS's segment (70h, where DOS 3 and 4
+; load it); else 0:0, which no DPB has, so --rw is refused.  A layer
+; that has put itself in DPBs (the first one's too) before VFD is
+; installed is never taken for IO.SYS.  AX, DX only.
+find_iosys:
+        push bx
+        push cx
+        push di
+        push es
+        mov ah, 52h
+        int 21h
+        lea di, [bx + 22h]              ; the NUL device's header
+        xor ax, ax
+        xor dx, dx
+        mov cx, 1000                    ; a damaged chain ends somewhere
+.walk:  test byte [es:di + 5], 80h      ; attribute bit 15: a character
+        jnz .next                       ; device
+        mov ax, di
+        mov dx, es
+.next:  cmp word [es:di], 0FFFFh
+        je .end
+        les di, [es:di]
+        loop .walk
+        jmp .no
+.end:   cmp dx, 70h
+        je .r
+.no:    xor ax, ax
+        xor dx, dx
+.r:     pop es
+        pop di
+        pop cx
+        pop bx
         ret
 
 ; res_open: open imgpath as MOUNT did (open_mode), in the resident
@@ -3101,10 +3493,14 @@ cmd_mount:
         jnc .vseg
         xor ax, ax
 .vseg:  mov [vfdseg], ax
-        test ax, ax                     ; IO.SYS's driver (D11 S2): the
-        jz .first                       ; resident copy's, or the first
-        mov es, ax                      ; DPB's now (VFD is not yet in
-        mov ax, [es:iosysdrv]           ; the chain)
+        test ax, ax                     ; IO.SYS's driver (D11 S2), and
+        jz .first                       ; the first DPB's (phantom): the
+        mov es, ax                      ; resident copy's, or found now
+        mov ax, [es:firstdrv]           ; (VFD is not yet in the chain)
+        mov [firstdrv], ax
+        mov ax, [es:firstdrv + 2]
+        mov [firstdrv + 2], ax
+        mov ax, [es:iosysdrv]
         mov dx, [es:iosysdrv + 2]
         jmp .iosys
 .first: mov ah, 52h
@@ -3112,7 +3508,10 @@ cmd_mount:
         les bx, [es:bx]
         mov si, [drvoff]
         mov ax, [es:bx + si]
-        mov dx, [es:bx + si + 2]
+        mov [firstdrv], ax
+        mov ax, [es:bx + si + 2]
+        mov [firstdrv + 2], ax
+        call find_iosys
 .iosys: mov [iosysdrv], ax
         mov [iosysdrv + 2], dx
         push cs
@@ -4026,12 +4425,12 @@ phantom:
         jne .no
         cmp [es:di + 1], al             ; IO.SYS's unit of the same number
         jne .no
-        mov bx, [drvoff]                ; on IO.SYS's driver
-        mov dx, [es:di + bx]
-        cmp dx, [iosysdrv]
+        mov bx, [drvoff]                ; on IO.SYS's driver (the first
+        mov dx, [es:di + bx]            ; DPB's, as DOS's drives were
+        cmp dx, [firstdrv]              ; when VFD was installed)
         jne .no
         mov dx, [es:di + bx + 2]
-        cmp dx, [iosysdrv + 2]
+        cmp dx, [firstdrv + 2]
         jne .no
         int 11h                         ; floppy drives in the BIOS
         xor cl, cl
@@ -4246,6 +4645,7 @@ cmd_eject:
         mov byte [es:di + S.reason], 0
         mov byte [es:di + S.mounted], 0
         mov byte [es:di + S.changed], 1
+        mov byte [es:di + S.wrote], 0
         mov bx, 0FFFFh
         xchg bx, [es:di + S.imghandle]
         sti
@@ -4337,8 +4737,12 @@ wfiles: mov es, [rseg]
 
 ; res_stamp: the resident copy's (ES) slot BX: if its image was
 ; written, its date and time now (stamp), from the resident PSP, whose
-; handle it is.  Registers but AX, CX, DX kept.
+; handle it is.  If DOS will not set them, the command goes on (the
+; image is written: only its date is old), and exit reports it
+; (stamp_fail).  Registers but AX, CX, DX kept.
 res_stamp:
+        cmp byte [es:bx + S.mounted], 0
+        je .r
         cmp byte [es:bx + S.wrote], 0
         je .r
         push bx
@@ -4349,11 +4753,63 @@ res_stamp:
         push bx
         mov bx, [es:bx + S.imghandle]
         call stamp
+        pushf
+        push ax
         mov bx, cs
         mov ah, 50h
         int 21h
+        pop ax
+        popf
         pop bx
+        jnc .r
+        call stamp_fail
 .r:     ret
+
+; stamp_fail: DOS error AL setting the date and time of the image in the
+; resident copy's (ES) slot BX, kept with its name for exit to report
+; (the first, if there are two)
+stamp_fail:
+        cmp byte [stmperr], 0
+        jne .r
+        mov [stmperr], al
+        push cx
+        push si
+        push di
+        push ds
+        push es
+        lea si, [bx + S.imgpath]
+        push es
+        pop ds
+        push cs
+        pop es
+        mov di, stmpname
+        mov cx, 128
+        rep movsb
+        pop es
+        pop ds
+        pop di
+        pop si
+        pop cx
+.r:     ret
+
+; stamp_line: "vfd: could not set the date and time of 'NAME' (DOS
+; error N)", for the image stamp_fail kept
+stamp_line:
+        mov si, m_prefix
+        call puts
+        mov si, m_nodate
+        call puts
+        mov si, m_q1
+        call puts
+        mov si, stmpname
+        call puts
+        mov si, m_doserr
+        call puts
+        mov al, [stmperr]
+        xor ah, ah
+        call putdec
+        mov si, m_rparen
+        jmp puts
 
 ; ----------------------------------------------------------------------
 ; VFD INSERT d: image -- what the chooser (M5) will do: the image goes
@@ -4414,12 +4870,16 @@ cmd_insert:
         mov al, 0
         jmp exit
 .done:  call get_slot
+        call outdate_line               ; the old image's date not set
         mov al, [stg + S.reason]
         test al, al
         jnz .refused
         call mounted_line
         mov al, 0
-        jmp exit
+        cmp byte [stg + S.stamperr], 0
+        je .st
+        mov al, 2
+.st:    jmp exit
 .refused:
         cmp al, E_CLEANUP               ; the drive kept its image
         jb .why
@@ -4435,6 +4895,24 @@ cmd_insert:
 .notours:
         mov dx, m_notours
         jmp fail
+
+; outdate_line: "A: could not set the date and time of the image it last
+; gave up (DOS error N)", if the last insertion into stg's drive took
+; out an image whose date and time DOS would not set
+outdate_line:
+        mov al, [stg + S.stamperr]
+        test al, al
+        jz .r
+        mov al, [drive]
+        call putdrive
+        mov si, m_outdate
+        call puts
+        mov al, [stg + S.stamperr]
+        xor ah, ah
+        call putdec
+        mov si, m_rparen
+        jmp puts
+.r:     ret
 
 ; reason_line: "MESSAGE 'NAME'" and the line's end, for the refused
 ; insertion in stg
@@ -4536,7 +5014,8 @@ cmd_status:
         mov si, m_emptyc
         call puts
         call reason_line
-.done:  mov es, [rseg]                  ; "A: takes 'NAME' next"
+.done:  call outdate_line
+        mov es, [rseg]                  ; "A: takes 'NAME' next"
         pop bx
         push bx
         cmp byte [es:bx + S.pending], 0
@@ -5137,12 +5616,17 @@ m_flush:   db "DOS's buffers could not be written to the disk in the drive", 0
 m_rwdos:   db 'read-write mounts need a DOS version VFD has been tested on (4.00)', 0
 m_rwdrv:   db "read-write mounts need the host drive on IO.SYS's own driver", 0
 m_norw:    db 'cannot open the image to write (read-only, or open elsewhere)', 0
+m_xlink:   db 'another file or directory on its disk shares its clusters (cross-linked: run CHKDSK)', 0
+m_volchk:  db 'cannot check that no other file shares its clusters: the directories of its disk are damaged or nested too deep', 0
 m_keptc:   db ' kept its disk: ', 0
+m_nodate:  db 'could not set the date and time of', 0
+m_outdate: db ' could not set the date and time of the image it last gave up (DOS error ', 0
 errmsgs:   dw m_nosft, m_notlocal, m_selfhost, m_onvfd, m_secsize
            dw m_noshare, m_noprobe, m_noopen
            dw m_badsize, m_badbpb, m_nobpb, m_fragmented, m_badchain
            dw m_fatcopies, m_readfat, m_readimg, m_differ, m_critins
            dw m_cleanup, m_wfiles2, m_flush, m_rwdos, m_rwdrv, m_norw
+           dw m_xlink, m_volchk
 m_twodrives: db 'VFD serves two drives at most', 0
 m_badopt:  db 'unrecognized option', 0
 m_filesopen: db 'files are open on', 0
@@ -5210,6 +5694,8 @@ gr_h:     resw 1
 gr_jft:   resd 1
 actseg:   resw 1                  ; the resident copy whose cliact is set
 rslot:    resw 1
+stmperr:  resb 1                  ; stamp_fail's DOS error (0: none)
+stmpname: resb 128                ; and the image's name
 curdrv:   resb 1
 numio:    resb 1
 ord:      resb 1

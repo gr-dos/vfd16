@@ -12,7 +12,8 @@ HELPERS = build/mbr.bin build/wrtest.com build/hold.com build/hostop.com \
           build/rdsecs.com build/fault.com build/dosdump.com build/bufs.com \
           build/bios13.com build/midswap.com build/vfdx.com build/fg.com \
           build/kbspy.com build/dirty.com build/wrsecs.com build/wfail.com \
-          build/drvstub.com build/wbcache.com
+          build/drvstub.com build/wbcache.com build/pwrite.com \
+          build/stacks.com
 
 all: vfd.com build/vfdtrace.com
 
