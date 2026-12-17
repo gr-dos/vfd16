@@ -144,7 +144,7 @@ installer, from VFD's A:, with the hotkey for each disk.
 | 2 VFDBENCH A:, C:, B: | | | | |
 | 3.1 chooser at the prompt | | | | |
 | 3.2 XT hotkey | | | | |
-| 3.x default hotkey | phaistos | GR-DOS 4.0 | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); Ctrl+Alt+F12 not tried with `VFD HOTKEY`; byte at 40:96 not recorded | 2026-12-16 |
+| 3.x default hotkey | phaistos | GR-DOS 4.0 | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); after `VFD HOTKEY Ctrl+Alt+F12` (which warns of no enhanced keyboard), Ctrl+Alt+F12 works; byte at 40:96 not recorded | 2026-12-16 |
 | 3.3 lock lights | | | | |
 | 3.4 graphics mode | | | | |
 | 4 Silpheed install, game | phaistos | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
