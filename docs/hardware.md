@@ -6,7 +6,8 @@ there is one. Each step says what to record; put the results in the
 "Results" table at the end, and the answers to the open questions in
 design.md's table of open questions.
 
-**Only part of it has been done** (on phaistos: see "Results"). M8's
+**Only part of it has been done** (on phaistos, a V20 machine: see
+"Results"). M8's
 software is done and verified in emulators; M8's acceptance, and the
 MVP's, need this procedure followed and its results recorded (the
 primary acceptance test, a Sierra multi-disk installer, is step 5:
@@ -140,18 +141,18 @@ disk 2 chosen with the hotkey. Another, if there is one, the same way:
 | Step | Machine | DOS | Result | Date |
 |---|---|---|---|---|
 | 1.1 DOS, free memory | | | | |
-| 1.2 SHARE | phaistos | GR-DOS 4.0 | MOUNT refused until SHARE was loaded ("load SHARE first"), as designed; works once it is | 2026-12-16 |
-| 1.3 A: taken (phantom?) | phaistos, floppy drives disabled | GR-DOS 4.0 | MOUNT works | 2026-12-16 |
+| 1.2 SHARE | phaistos (V20) | GR-DOS 4.0 | MOUNT refused until SHARE was loaded ("load SHARE first"), as designed; works once it is | 2026-12-16 |
+| 1.3 A: taken (phantom?) | phaistos (V20), floppy drives disabled | GR-DOS 4.0 | MOUNT works | 2026-12-16 |
 | 1.4 DIR, COPY, FC | | | | |
 | 1.5 extents of each image | | | | |
 | 1.6 VFD's size (MEM) | | | | |
 | 2 VFDBENCH A:, C:, B: | | | | |
 | 3.1 chooser at the prompt | | | | |
 | 3.2 XT hotkey | | | | |
-| 3.x default hotkey | phaistos | GR-DOS 4.0 | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); after `VFD HOTKEY Ctrl+Alt+F12` (which warns of no enhanced keyboard), Ctrl+Alt+F12 works; byte at 40:96 not recorded | 2026-12-16 |
+| 3.x default hotkey | phaistos (V20) | GR-DOS 4.0 | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); after `VFD HOTKEY Ctrl+Alt+F12` (which warns of no enhanced keyboard), Ctrl+Alt+F12 works; byte at 40:96 not recorded | 2026-12-16 |
 | 3.3 lock lights | | | | |
 | 3.4 graphics mode | | | | |
-| 4 Silpheed install, game | phaistos | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
+| 4 Silpheed install, game | phaistos (V20) | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
 | 4 Silpheed 3½ trace | | | | |
-| 5 Sierra installer | phaistos | GR-DOS 4.0 | Silpheed's (step 4): passed. Not yet on nanite; VFDTRACE's direct INT 13h count not recorded | 2026-12-16 |
+| 5 Sierra installer | phaistos (V20) | GR-DOS 4.0 | Silpheed's (step 4): passed. Not yet on nanite; VFDTRACE's direct INT 13h count not recorded | 2026-12-16 |
 | 6 caches | | | | |

@@ -19,9 +19,9 @@ hotkey, and it works on MS-DOS 3.30 and 5.00 as well as 4.00 (writable
 mounts on 4.00 only). That is M8's software, verified in emulators.
 M8's acceptance on real hardware, and with it the MVP's, is still to
 come: Silpheed's install, a Sierra multi-disk installer and so the
-primary acceptance test, has passed on one machine (phaistos, its
-floppy drives disabled, GR-DOS 4.0, the disk changed with the hotkey);
-nothing has run on nanite, where issue #1 asks for it, or an XT.
+primary acceptance test, has passed on one machine (phaistos, a V20,
+its floppy drives disabled, GR-DOS 4.0, the disk changed with the
+hotkey); nothing has run on nanite, where issue #1 asks for it.
 The procedure, and the table its results go in, are in
 [`docs/hardware.md`](docs/hardware.md); until it has been followed,
 M8 and the MVP stay open.
