@@ -48,6 +48,9 @@
 ;        bytes of the file through DOS, from offset 1024, as an
 ;        on-access virus scanner does: DOS keeps that sector in one of
 ;        its buffers
+; 32768  a drive's DPB (INT 21h AH=32h) comes back as a copy (the
+;        first 33 bytes), its bytes per sector 1024: a sector size VFD
+;        and VFDBENCH do not serve; DOS's own DPB is untouched
 ;
 ; Always: the flags each INT 21h AH=0Bh call arrives with are recorded,
 ; and counted; INT 2Fh AX=D701h returns them in BX, the count in CX.
@@ -67,6 +70,7 @@ inpsp:  db 0                            ; 1: between AH=50h calls
 armed:  db 0                            ; 2048: an open was seen
 scan:   db 0                            ; 16384: scanning now
 sbuf:   times 100 db 0
+fdpb:   times 33 db 0                   ; 32768: the DPB handed back
 lastfl: dw 0                            ; flags of the last AH=0Bh call
 count0b: dw 0
 devh:   dw -1, -1, 0, 0, 0              ; a block device, for BP:SI
@@ -122,7 +126,36 @@ int21:  pushf                           ; the flags as they came
         popf
         jmp .chain
 .nrec:  popf
-        cmp ax, 5701h                   ; 8192: no date and time set
+        cmp ah, 32h                     ; 32768: the DPB, 1024-byte sectors
+        jne .date
+        test word [cs:mode], 32768
+        jz .date
+        pushf
+        call far [cs:old21]
+        cmp al, 0FFh
+        jne .copy
+        iret
+.copy:  push cx
+        push si
+        push di
+        push es
+        push cs
+        pop es
+        mov si, bx
+        mov di, fdpb
+        mov cx, 33
+        cld
+        rep movsb
+        pop es
+        pop di
+        pop si
+        pop cx
+        push cs
+        pop ds
+        mov bx, fdpb
+        mov word [bx + 2], 1024
+        iret
+.date:  cmp ax, 5701h                   ; 8192: no date and time set
         jne .ver
         test word [cs:mode], 8192
         jz .ver

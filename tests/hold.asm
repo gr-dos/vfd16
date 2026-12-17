@@ -1,11 +1,12 @@
 ; hold.asm - HOLD.COM: keep a file open, resident, in a sharing mode
 ;
 ; A test helper, never part of VFD.  "HOLD m path" opens the file for
-; reading with sharing mode m and stays resident, so the handle stays
+; reading (X: writing) with sharing mode m and stays resident, so the handle stays
 ; open, as VFD would keep an image open for the life of a mount:
 ;
 ;   C  compatibility (3D00h)    W  deny write (3D20h)
 ;   A  deny all (3D10h)         N  deny none (3D40h)
+;   X  for writing, deny none (3D41h)
 ;
 ; Prints "held" (status 0), or "not held N" with DOS's error (status 2).
 ;
@@ -30,6 +31,9 @@
         je .m
         mov al, 10h
         cmp byte [si - 1], 'A'
+        je .m
+        mov al, 41h
+        cmp byte [si - 1], 'X'
         je .m
         mov al, 40h
 .m:     push ax

@@ -15,9 +15,9 @@ cannot be meaningfully tested on it.
 | GR-DOS, QEMU, two floppies | Same, with two | Refusing both; an explicit replace option | Yes (M3 on) |
 | **GR-DOS on DOSBox-X's emulated 8086** (the same hard disk booted with `boot c:`, `cputype=8086`, ended by `-time-limit`) | Real DOS on an 8086-only CPU | Proves no 186+ instruction slips in. NASM's `cpu 8086` also enforces this when assembling. Its BIOS reports a floppy drive, so D: is used | Yes (M2 on) |
 | GR-DOS, QEMU, a second hard disk | D: as a FAT12 disk, or as a FAT16 disk above 32 MB | The host filesystems VFD supports | Yes (M2 on) |
-| MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | By hand, "as feasible" |
+| MS-DOS 3.30, 5.00 | Licensed images, not redistributable | The DOS 3.x DPB/CDS layouts; DOS 5's list of lists | `tests/otherdos.sh`, outside CI (M8): the read-only core passes on both |
 | Host unit tests | C (or a NASM-on-Linux harness) for pure logic | Edge cases that are slow to boot | Not needed so far: the logic stayed in assembly, and the boots are fast (the whole suite takes about two minutes). The request-to-extent mapping is tested in DOS instead, by reading every sector through INT 25h in runs that start and end everywhere |
-| **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8 |
+| **nanite** (physical) | Floppy-less 8088-class machine with CF | Primary acceptance | M8, by hand: `docs/hardware.md` |
 | XT / V20, physical | 83-key keyboard | Hotkey fallback, speed | M8 |
 
 Every QEMU test boots, runs one batch file of steps, then powers off
@@ -385,9 +385,12 @@ hotkey's repeats let through once the modifiers change (the review).
 
 Not tested here: the legacy buffer (480h and 482h both 0: SeaBIOS uses
 them, so it cannot be emulated), physical lights and Insert's toggle
-(SeaBIOS leaves it alone; M8, on hardware); the 83-key fallback (F10) and F11/F12's warning,
-which need a BIOS that reports no enhanced keyboard (M8, on an XT);
-modes 0, 2; 43 rows (EGA).
+(SeaBIOS leaves it alone; M8, on hardware); modes 0, 2; 43 rows (EGA).
+The F10 default and F11/F12's note, with a BIOS that reports no
+enhanced keyboard, are tested since M8's hardware (phaistos's BIOS
+reports none with a keyboard that has F12): KBFLAG 0 clears the flag,
+MOUNT then says Ctrl+Alt+F10, `VFD HOTKEY Ctrl+Alt+F11` sets it with
+the note (status 0), Ctrl+Alt+F10 without; KBFLAG 1 puts it back.
 
 ### M7: read-write (in CI now)
 
@@ -405,12 +408,18 @@ sectors if MOUNT did not drop them:
     `echo >`; DIR and copies back read what was written; INT 26h
     (WRSECS) writes 3 sectors;
   - persistence across a swap to W2 and back, and EJECT and MOUNT;
-  - DIRTY: a disk change asked for with a file open to write is
-    refused (reason 14h), the image kept; with the file closed and
-    renamed, and its entry renamed again in DOS's buffer of the
-    directory, marked dirty and not written (MS-DOS 4 writes its
-    buffers at a close and a rename, so DIRTY leaves one dirty
-    itself), it goes ahead;
+  - DIRTY: with a file open to write, a change asked for with no yes
+    (INT 2Fh AL=1) is refused, and so is one with a yes for a
+    generation not the drive's, or replaced by a request with none
+    before the safe point; with a yes for the drive's generation (AL=5)
+    the changes to W2 and back to W1 go ahead (as on a floppy), VFD's
+    query saying files were open; the yes for the change back is
+    refused once it is made; the file closed with W1 back in gets its size in W1, and W2
+    nothing; with the file renamed, and its entry renamed again in
+    DOS's buffer of the directory, marked dirty and not written
+    (MS-DOS 4 writes its buffers at a close and a rename, so DIRTY
+    leaves one dirty itself), a change goes ahead and the entry is in
+    W1;
   - INT 26h writes 64 sectors across FRAG.IMG's extents; INT 25h
     reads them back;
   - WFAIL: every host disk write failing (INT 13h AH=03h): the
@@ -482,7 +491,8 @@ sectors if MOUNT did not drop them:
 
 Each safeguard was checked against a mutant, a VFD with it taken out,
 which these boots fail: no check for files open to write before a
-change (DIRTY's first change goes ahead); no flush before it (the
+change (DIRTY's first change goes ahead: since M8 it does, by design,
+and the check only reports); no flush before it (the
 renamed entry is not in W1, W2 does not go in); no check of the host's
 driver before a write (DRVSTUB's layer gets the write); no date stamp;
 the write's command left in place after a write (the checks' reads of
@@ -516,14 +526,64 @@ caches and disk managers are evaluated on hardware); a freely
 redistributable INT 13h cache (none chosen yet); MS-DOS 3.30 and 5.00
 (S1 lists 4.00 only); power loss.
 
-### M8: installers and hardware
+### M8: installers, other DOSes and hardware
 
-- A Sierra multi-disk installer (licensed media, by hand) on nanite with
-  virtual A: and hotkey swaps.
-- Silpheed's installer against disposable writable working copies:
-  `RESOURCE.CFG` written on disk 1, the disk 2 `PAUSE` answered with the
-  chooser, the installed files identical to a real-floppy install; and
-  the "3½ floppy" play mode traced with VFDTRACE.
-- Memory footprint (MEM) and read throughput recorded; an XT/V20 run
-  where possible.
-- The VFDTRACE results from M2 confirmed on nanite.
+Outside CI (licensed media, given by path; never in this repository):
+
+- **`tests/silpheed.sh DISK1 DISK2`**: Silpheed's original installer,
+  two QEMU boots of GR-DOS with keys typed as a person would: from a
+  real (emulated) floppy drive, the disks changed through QEMU's
+  monitor; and from VFD's `--rw` A: on a directory of working copies,
+  the chooser answering "insert Disk 2". Each install complete by
+  itself (the review's F5): for the known 2.2 disks, exactly the 42
+  files of `tests/silpheed.sha256` (names and digests, made from the
+  original disks with the same answers), `SIERRA.EXE` and `S.EXE`
+  among them, and the check shown to refuse a tree missing one; every
+  file copied out checked. `C:\SIERRA` the same after
+  both, `RESOURCE.CFG` the same, disk 1 changed only in its directory
+  sector and data, disk 2 not at all, `fsck.fat` finding nothing new.
+  M7's VFD fails it (the change refused while INSTALL.EXE holds
+  `RESOURCE.CFG` open: the batch asks for disk 2 forever). Other disks
+  (no manifest, unless `MANIFEST` gives one): the script says the
+  installs only match, not that they are complete, and exits 3.
+- **`tests/otherdos.sh 330|500 DISK DISK`**: MS-DOS 3.30 (C: made with
+  its FORMAT /S: its SYS writes no boot sector) and 5.00 (its SYS,
+  SHARE, MEM and CHKDSK expanded by `tests/szdd.py`), booted from C:
+  with no floppy drive: MOUNT on A: and B:, DIR and COPY, an insertion,
+  the chooser at a PAUSE, EJECT, STATUS, `--rw` refused (S1), UNLOAD
+  leaving DOS's drive tables (DOSDUMP) as they were; MS-DOS 5.00's MEM
+  shows VFD's 14,496 bytes; the images unchanged.
+
+In CI, added in M8 (`tests/grdos.sh`):
+
+- **Files open for writing at a change** (rw, rwconf, rwboot; the
+  review's F1): DIRTY's requests through INT 2Fh, above. HOLD X
+  holding a file open to write: INSERT, MOUNT and EJECT ask "Change
+  the disk anyway (y/N)?"; "n", an empty file and none on standard
+  input refuse (status 2, W2 still in A:, nothing said changed); "y"
+  goes on, and says so; EJECT `--force` does not ask. The chooser, B:
+  --rw on RWD: asks over the list; Esc, N and Enter go back to it, the
+  disk unchanged; Y changes it, STATUS saying files were open; the
+  next change asks again; a change with no file open (the first) is
+  not asked; UNLOAD is refused. Silpheed's install answers Y
+  (`tests/silpheed.sh`). With VFD's writes failing (DRVSTUB), each run by
+  RUNDIRTY (a file open to write on A:, a buffer of A:'s dirty in DOS),
+  with `--force`: INSERT, MOUNT and EJECT are refused, W2 stays in A:, and nothing
+  (they, STATUS, the query through ASK) says the disk changed.
+- **VFDBENCH** (bench; the review's F3): a run on VFD's A: (2880
+  sectors, 2 passes); `/CALC`, the report for given counts, against
+  Python's arithmetic: a run across midnight (the tick count back to 0
+  after 1800B0h), 65535 passes of 65535 sectors in one tick and in
+  almost a day, no time at all; pass counts of 0, over 65535, not
+  digits, an extra operand, and a tick count over 32 bits refused
+  (status 1). (F4) With 8K free (LOWMEM) it says there is not enough
+  memory for its buffer, with 40K it runs; a drive DOS does not have,
+  and a DPB saying 1024-byte sectors (FAULT 32768), are refused
+  (status 2).
+
+On hardware, by hand: `docs/hardware.md` (nanite; an XT or V20 where
+there is one): SHARE, the phantom A: (Q1), DIR, COPY and FC, the
+images' extents on CF, VFD's size, VFDBENCH's rates, the chooser and
+the lock lights, the XT's hotkey, a graphics program, Silpheed's
+install and its "3½ floppy" play mode traced with VFDTRACE, a Sierra
+multi-disk installer, disk caches.

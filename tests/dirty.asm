@@ -1,27 +1,37 @@
-; dirty.asm - DIRTY.COM: a disk change asked for on a writable VFD drive
+; dirty.asm - DIRTY.COM: disk changes asked for on a writable VFD drive
 ; while a file is open on it to write, then while DOS's buffers for it
 ; are dirty
 ;
-; A test helper, never part of VFD.  "DIRTY d:\file image" (image a
-; full name):
+; A test helper, never part of VFD.  "DIRTY d:\file image back" (image
+; and back full names; back the image in d: now):
 ;
 ;   1. creates d:\file and writes 100 bytes to it ("DIRTY DATA..."),
 ;      leaving it open: DOS holds them in a buffer; says "dirty N", the
 ;      dirty buffers DOS holds for d:
-;   2. asks VFD to put image in d: (INT 2Fh AX=D601h, as the chooser
-;      does) and makes a DOS call (AH=30h), where VFD's safe point
-;      runs; says "open: reason XX pending P", from VFD's query (AL=3):
-;      BH, why the change was refused (14h: files open to write), and
-;      AH bit 0, still pending
-;   3. closes the file, then renames it to d:\file2 (FILE with its last
-;      letter made '2').  MS-DOS 4 writes its buffers at both, so to
-;      leave one dirty with no file open, as a program could (FCB
-;      calls, a DOS that defers), DIRTY changes the entry's name in
-;      DOS's buffer of that directory sector to FILE with its last
-;      letter '3', and marks the buffer dirty: "marked N" (1: found);
-;      "dirty N".  Only a write of DOS's buffers can put that name on
-;      a disk: VFD's, before the disk changes, puts it on the old one
-;   4. asks again and makes a DOS call: "closed: reason XX pending P"
+;   2. asks VFD to put image in d: (INT 2Fh AX=D601h, no yes) and
+;      makes a DOS call (AH=30h), where VFD's safe point runs; says
+;      "open: reason XX pending P files F", from VFD's query (AL=3):
+;      BH, why the change was refused (0: it was not; 14h, files open
+;      to write), AH bit 0, still pending, and bit 4, files were open
+;      on d: to write when it changed.  Then, each answered the same
+;      way, with the yes of AX=D605h: for a generation that is not the
+;      drive's ("stale: ..."); for the drive's, but asked again with
+;      D601h before the safe point ("replaced: ..."); for the drive's
+;      ("yes: ...": as a floppy's, the change goes on)
+;   3. asks for back again, with a yes: "back: ...", the file still
+;      open; then for image with the yes for the generation before
+;      that change ("reuse: ...")
+;   4. closes the file, back in d: (MS-DOS 4 updates its directory
+;      entry, as the name there is the file's), then renames it to
+;      d:\file2 (FILE with its last letter made '2').  MS-DOS 4 writes
+;      its buffers at both, so to leave one dirty with no file open, as
+;      a program could (FCB calls, a DOS that defers), DIRTY changes
+;      the entry's name in DOS's buffer of that directory sector to
+;      FILE with its last letter '3', and marks the buffer dirty:
+;      "marked N" (1: found); "dirty N".  Only a write of DOS's buffers
+;      can put that name on a disk: VFD's, before the disk changes,
+;      puts it on the old one
+;   5. asks for image again, no yes: "closed: ..."
 ;
 ; Critical errors are answered Fail.  The dirty count reads MS-DOS 4's
 ; buffer hash table (INC/BUFFER.INC: an entry of 8 bytes, the bucket's
@@ -45,6 +55,9 @@
         call skip
         mov [image], si
         call word_
+        call skip
+        mov [back], si
+        call word_
         mov si, [file]
         mov al, [si]
         and al, 0DFh
@@ -66,9 +79,32 @@
         call dirty
 
         mov si, s_open                  ; 2
+        mov ax, [image]
+        xor bp, bp
+        call ask
+        mov si, s_stale
+        mov ax, [image]
+        mov bp, 2
+        call ask
+        mov si, s_repl
+        mov ax, [image]
+        mov bp, 4
+        call ask
+        mov si, s_yes
+        mov ax, [image]
+        mov bp, 1
+        call ask
+        mov si, s_back                  ; 3
+        mov ax, [back]
+        mov bp, 1
+        call ask
+        mov [saved], dx                 ; the yes it was given
+        mov si, s_reuse
+        mov ax, [image]
+        mov bp, 3
         call ask
 
-        mov bx, [fh]                    ; 3: closed, renamed
+        mov bx, [fh]                    ; 4: closed, renamed
         mov ah, 3Eh
         int 21h
         jc .err
@@ -89,7 +125,9 @@
         call mark
         call dirty
 
-        mov si, s_closed                ; 4
+        mov si, s_closed                ; 5
+        mov ax, [image]
+        xor bp, bp
         call ask
         mov ax, 4C00h
         int 21h
@@ -103,15 +141,36 @@
         mov ax, 4C02h
         int 21h
 
-; ask: the image asked for, a DOS call, and VFD's answer, after SI's
-; label
-ask:    mov dx, si
+; ask: the image AX asked for, a DOS call, and VFD's answer, after
+; SI's label.  BP: 0 no yes (D601h); with a yes (D605h) for the drive's
+; generation (1), one more (2), saved (3); 4 the drive's, then D601h.
+; DX = the drive's generation before the request.
+ask:    push ax
+        mov dx, si
         mov ah, 9
         int 21h
-        mov si, [image]
+        mov bl, [drv]                   ; the generation
+        mov ax, 0D606h
+        int 2Fh
+        mov [gen], dx
+        pop si
         mov bl, [drv]
         mov ax, 0D601h
+        test bp, bp
+        jz .go
+        mov al, 5
+        cmp bp, 2
+        jne .g3
+        inc dx
+.g3:    cmp bp, 3
+        jne .g4
+        mov dx, [saved]
+.g4:    cmp bp, 4
+        jne .go
         int 2Fh
+        mov bl, [drv]
+        mov ax, 0D601h
+.go:    int 2Fh
         mov ah, 30h                     ; the safe point
         int 21h
         mov bl, [drv]
@@ -127,13 +186,28 @@ ask:    mov dx, si
         mov ah, 9
         int 21h
         pop ax
+        push ax
         mov al, ah
         and al, 1
         add al, '0'
         mov dl, al
         mov ah, 2
         int 21h
-        jmp nl
+        mov dx, s_files
+        mov ah, 9
+        int 21h
+        pop ax
+        mov al, ah
+        mov cl, 4
+        shr al, cl
+        and al, 1
+        add al, '0'
+        mov dl, al
+        mov ah, 2
+        int 21h
+        call nl
+        mov dx, [gen]
+        ret
 
 ; mark: the entry named file2 in a directory buffer of drv's renamed
 ; to its last letter '3', the buffer marked dirty; "marked N"
@@ -314,6 +388,7 @@ nl:     mov dx, s_nl
 
 file:   dw 0
 image:  dw 0
+back:   dw 0
 drv:    db 0
 fh:     dw 0
 data:   db 'DIRTY DATA, WRITTEN BEFORE THE DISK CHANGE: '
@@ -321,6 +396,14 @@ data:   db 'DIRTY DATA, WRITTEN BEFORE THE DISK CHANGE: '
         times 100 - ($ - data) db '.'
 s_open: db 'open: $'
 s_closed: db 'closed: $'
+s_back: db 'back: $'
+s_stale: db 'stale: $'
+s_repl: db 'replaced: $'
+s_yes:  db 'yes: $'
+s_reuse: db 'reuse: $'
+gen:    dw 0
+saved:  dw 0
+s_files: db ' files $'
 s_reason: db 'reason $'
 s_pend: db ' pending $'
 s_dirty: db 'dirty $'

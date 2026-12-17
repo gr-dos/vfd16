@@ -24,18 +24,13 @@
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
 #   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
-#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks) and the tool vfdtrace, as .com files (default:
+#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty, lowmem, kbflag) and the tools vfdtrace and vfdbench, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
 #              directory.
 
 set -u
-
-GRDOS_VERSION=0.08
-GRDOS_IMAGE=gr-dos-$GRDOS_VERSION-1440k.img
-GRDOS_SHA256=337994926c7794c48cf6fc7340800c63dae7db0711f2507277571c099396a0a1
-GRDOS_URL=https://github.com/gr-dos/gr-dos/releases/download/v$GRDOS_VERSION/$GRDOS_IMAGE
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 com=${1:-$top/vfd.com}
@@ -53,138 +48,14 @@ done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
-         "$bld/pwrite.com" "$bld/stacks.com" "$bld/vfdtrace.com"; do
+         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/lowmem.com" "$bld/kbflag.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
-cache=$top/build/grdos
-mkdir -p "$cache"
-if ! echo "$GRDOS_SHA256  $cache/$GRDOS_IMAGE" | sha256sum -c --status 2>/dev/null; then
-    curl -fsSL -o "$cache/$GRDOS_IMAGE.tmp" "$GRDOS_URL" || exit 2
-    echo "$GRDOS_SHA256  $cache/$GRDOS_IMAGE.tmp" | sha256sum -c --quiet || exit 2
-    mv "$cache/$GRDOS_IMAGE.tmp" "$cache/$GRDOS_IMAGE"
-fi
+. "$top/tests/harness.sh"
+fetch_grdos
+start_work grdosvfd
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/grdosvfd.XXXXXX")
-pass=0
-fail=0
-LC_ALL=C
-TZ=UTC
-export LC_ALL TZ
-
-ok()     { pass=$((pass + 1)); }
-not_ok() { echo "FAIL: $*"; fail=$((fail + 1)); }
-
-# check NAME COMMAND...
-check() {
-    name=$1
-    shift
-    if "$@"; then ok; else not_ok "$name"; fi
-}
-
-# rc STEP EXPECTED-STATUS
-rc() {
-    got=$(tr -d ' \r' < "R$1.TXT" 2>/dev/null | sed 's/^rc//')
-    if [ "$got" = "$2" ]; then
-        ok
-    else
-        not_ok "step $1: exit status ${got:-missing}, expected $2"
-        sed 's/^/    /' "O$1.TXT" 2>/dev/null
-    fi
-}
-
-# says STEP TEXT: the step's output has a line containing TEXT
-says() {
-    if tr -d '\r' < "O$1.TXT" 2>/dev/null | grep -qF -- "$2"; then
-        ok
-    else
-        not_ok "step $1: output lacks '$2'"
-        sed 's/^/    /' "O$1.TXT" 2>/dev/null
-    fi
-}
-
-# lacks STEP TEXT: the step's output has no line containing TEXT
-lacks() {
-    if tr -d '\r' < "O$1.TXT" 2>/dev/null | grep -qF -- "$2"; then
-        not_ok "step $1: output has '$2'"
-        sed 's/^/    /' "O$1.TXT" 2>/dev/null
-    else
-        ok
-    fi
-}
-
-# ------------------------------------------------------------------
-# the hard disk
-
-HD_CYLINDERS=65
-HD_HEADS=16
-HD_SECTORS=63
-HD_OFFSET=$((HD_SECTORS * 512))
-
-# bytes N VALUE: VALUE as N little-endian bytes, as printf escapes
-bytes() {
-    n=$1 v=$2 r=
-    while [ "$n" -gt 0 ]; do
-        r="$r\\$(printf '%03o' $((v % 256)))"
-        v=$((v / 256))
-        n=$((n - 1))
-    done
-    printf '%s' "$r"
-}
-
-# mkdisk IMAGE CYLINDERS FAT-BITS LABEL: a hard disk image of CYLINDERS
-# cylinders (16 heads, 63 sectors a track), with one active primary
-# partition filling it, FAT12 (type 01h) or FAT16 (type 06h), of 4
-# sectors a cluster (as gr-dos/fdimg16's tests make it)
-mkdisk() {
-    rm -f "$1"
-    total=$(($2 * HD_HEADS * HD_SECTORS))
-    size=$((total - HD_SECTORS))
-    last=$(($2 - 1))
-    ptype=6
-    [ "$3" = 12 ] && ptype=1
-    truncate -s $((total * 512)) "$1"
-    entry="\\200\\001\\001\\000$(bytes 1 $ptype)$(bytes 1 $((HD_HEADS - 1)))"
-    entry="$entry$(bytes 1 $((HD_SECTORS | (last / 256) * 64)))$(bytes 1 $((last % 256)))"
-    entry="$entry$(bytes 4 $HD_SECTORS)$(bytes 4 $size)"
-    # shellcheck disable=SC2059
-    printf "$entry" | dd of="$1" bs=1 seek=446 conv=notrunc 2>/dev/null
-    printf '\125\252' | dd of="$1" bs=1 seek=510 conv=notrunc 2>/dev/null
-    # one reserved sector and no alignment, as DOS FORMAT lays it out:
-    # MS-DOS 4.00 hangs on mkfs.fat's default, aligned layout
-    mkfs.fat -F "$3" -s 4 -a -R 1 -g $HD_HEADS/$HD_SECTORS -h $HD_SECTORS \
-        -n "$4" --offset $HD_SECTORS "$1" $((size / 2)) >/dev/null
-    # MS-DOS 4.00's IO.SYS believes a hard disk's boot sector only if
-    # its OEM name starts with MSDOS, IBM or OS2
-    printf 'MSDOS5.0' | dd of="$1" bs=1 seek=$((HD_OFFSET + 3)) conv=notrunc 2>/dev/null
-}
-
-# mkhdd IMAGE: C:, 32 MB, FAT16 (sector numbers fit in 16 bits)
-mkhdd() { mkdisk "$1" $HD_CYLINDERS 16 VFDTEST; }
-
-crlf() { sed 's/$/\r/'; }
-
-rc_bat() {
-    cat <<'EOS'
-@echo off
-if errorlevel 3 goto rc3
-if errorlevel 2 goto rc2
-if errorlevel 1 goto rc1
-echo rc0 >c:\r%1.txt
-goto end
-:rc1
-echo rc1 >c:\r%1.txt
-goto end
-:rc2
-echo rc2 >c:\r%1.txt
-goto end
-:rc3
-echo rc3 >c:\r%1.txt
-:end
-EOS
-}
-
-cd "$work" || exit 2
 hd=hd.img
 hdp="$hd@@$HD_OFFSET"
 mkhdd $hd
@@ -193,21 +64,7 @@ mlabel -c -i "$hdp" :: || exit 2
 dd if="$mbr" of=$hd bs=446 count=1 conv=notrunc 2>/dev/null
 
 # the first boot: from the GR-DOS floppy, to make C: bootable
-cp "$cache/$GRDOS_IMAGE" boot.img
-chmod u+w boot.img
-printf '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\ncopy a:\\share.exe c:\\ >nul\r\ncopy a:\\chkdsk.com c:\\ >nul\r\ncopy a:\\subst.exe c:\\ >nul\r\ncopy a:\\debug.com c:\\ >nul\r\noff\r\n' > autoexec.bat
-printf '\260\000\346\364\315\040' > off.com
-mcopy -o -i boot.img autoexec.bat off.com :: || exit 2
-timeout 300 "$QEMU" -display none -no-reboot -m 4 \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-    -drive "file=boot.img,if=floppy,index=0,format=raw" \
-    -drive "file=$hd,if=none,format=raw,id=hd0" \
-    -device "ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=$HD_CYLINDERS,heads=$HD_HEADS,secs=$HD_SECTORS" \
-    -boot a >qemu1.log 2>&1
-status=$?
-check "first boot: QEMU exit status $status, expected 1 (OFF.COM)" [ "$status" -eq 1 ]
-check "first boot: SYS made C: bootable" \
-    sh -c "mdir -a -i '$hdp' ::IO.SYS && mdir -i '$hdp' ::COMMAND.COM" >/dev/null 2>&1
+sysboot $hd "$grdos_img" '@echo off\r\na:\\sys c: >c:\\sys.txt\r\ncopy a:\\command.com c:\\ >nul\r\ncopy a:\\mem.exe c:\\ >nul\r\ncopy a:\\share.exe c:\\ >nul\r\ncopy a:\\chkdsk.com c:\\ >nul\r\ncopy a:\\subst.exe c:\\ >nul\r\ncopy a:\\debug.com c:\\ >nul\r\n'
 
 # ------------------------------------------------------------------
 # the images
@@ -451,8 +308,8 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 # FILES=30: the default 8 runs out when files are held open (below)
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
-for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace \
-         dirty wrsecs wfail drvstub wbcache pwrite stacks; do
+for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace vfdbench \
+         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty lowmem kbflag; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -603,50 +460,6 @@ dd if=$hd of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 
 # ------------------------------------------------------------------
-# bootc DIR [QEMU-ARGS...]: boot a copy of the second boot's disk
-# (before.img, or $BASE) from C:, with DIR/steps.txt as its steps; then
-# fetch the results into DIR.  With no QEMU arguments, QEMU has no
-# floppy drive.  NOSHARE=1: without SHARE.  The caller's checks then
-# run in DIR.
-bootc() {
-    bd=$1
-    shift
-    [ $# -gt 0 ] || set -- -global isa-fdc.fdtypeA=none -global isa-fdc.fdtypeB=none
-    mkdir -p "$bd"
-    cp "${BASE:-before.img}" "$bd/hd.img"
-    crlf < "$bd/steps.txt" > "$bd/steps.bat"
-    mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/steps.bat" :: || exit 2
-    if [ "${NOSHARE:-0}" = 1 ]; then
-        echo x > "$bd/noshare.flg"
-        mcopy -o -i "$bd/hd.img@@$HD_OFFSET" "$bd/noshare.flg" :: || exit 2
-    fi
-    kpid=
-    if [ -n "${KEYS:-}" ]; then
-        rm -f "$bd/mon.sock" "$bd/dbg.log" "$bd/keys.ok" "$bd/keys.err"
-        set -- "$@" -debugcon "file:$bd/dbg.log" -qmp "unix:$bd/mon.sock,server,nowait"
-        python3 "$top/tests/keys.py" "$bd/mon.sock" "$bd/dbg.log" "$KEYS" "$bd" &
-        kpid=$!
-    fi
-    timeout 300 "$QEMU" -display none -no-reboot -m 4 \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-        "$@" \
-        -drive "file=$bd/hd.img,if=none,format=raw,id=hd0" \
-        -device "ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=$HD_CYLINDERS,heads=$HD_HEADS,secs=$HD_SECTORS" \
-        -boot c >"$bd/qemu.log" 2>&1
-    status=$?
-    check "$bd: QEMU exit status $status, expected 1 (OFF.COM)" [ "$status" -eq 1 ]
-    if [ -n "$kpid" ]; then
-        wait "$kpid"
-        check "$bd: every keystroke typed ($(cat "$bd/keys.err" 2>/dev/null))" [ -f "$bd/keys.ok" ]
-    fi
-    (
-        cd "$bd" || exit 2
-        mcopy -n -i "hd.img@@$HD_OFFSET" '::R*.TXT' '::O*.TXT' . 2>/dev/null
-        rm -rf OUT
-        mcopy -s -n -i "hd.img@@$HD_OFFSET" ::OUT . 2>/dev/null
-    )
-}
-
 # ------------------------------------------------------------------
 # Other drive letters, a boot each: B:, GR-DOS's other phantom floppy
 # (IO.SYS's unit 1), and D:, a letter DOS has no drive for, which VFD
@@ -2030,6 +1843,13 @@ fg bda m1 m1 >c:\o21.txt
 fg bda r1 r50 >c:\o22.txt
 vfd unload >c:\o23.txt
 call rc 23
+kbflag 0 >c:\o47.txt
+vfd mount a: c:\hk >c:\o48.txt
+vfd hotkey ctrl+alt+f11 >c:\o49.txt
+call rc 49
+vfd hotkey ctrl+alt+f10 >c:\o50.txt
+vfd unload >nul
+kbflag 1 >c:\o51.txt
 EOS
 cat > hotkey/keys.txt <<'EOS'
 # w1: the old hotkey goes to the program
@@ -2201,6 +2021,17 @@ for k in 20 21 22; do
     says $k "toggles kept"
 done
 rc 23 0
+# a BIOS that reports no enhanced keyboard (phaistos's, with one that
+# has F12): F10 the default; F11 or F12 set, with the way back
+says 47 "kbflag 0"
+says 48 "A: chooses from 'C:\\HK': 3 images, Ctrl+Alt+F10"
+rc 49 0
+says 49 "vfd: the BIOS reports no enhanced keyboard, but many send F11 and F12 anyway:"
+says 49 "     if this hotkey does nothing, choose one without them (Ctrl+Alt+F10)"
+says 49 "hotkey Ctrl+Alt+F11"
+lacks 50 "enhanced keyboard"
+says 50 "hotkey Ctrl+Alt+F10"
+says 51 "kbflag 1"
 cd ..
 
 # ------------------------------------------------------------------
@@ -2304,6 +2135,12 @@ for f in W1 W2 WF NW RO; do
     mcopy -m -i "$rb" "$(echo $f | tr A-Z a-z).img" "::RW/$f.IMG" || exit 2
 done
 mattrib -i "$rb" +r ::RW/RO.IMG || exit 2
+# answers to VFD's question (rwconf)
+printf 'y\r\n' > yes.txt
+printf 'n\r\n' > no.txt
+: > empty.txt
+mcopy -i "$rb" yes.txt ::RW/YES.TXT && mcopy -i "$rb" no.txt ::RW/NO.TXT &&
+mcopy -i "$rb" empty.txt ::RW/EMPTY.TXT || exit 2
 mcopy -m -i "$rb" d1.img ::RWD/D1.IMG && mcopy -m -i "$rb" d2.img ::RWD/D2.IMG &&
 mcopy -i "$rb" n1.dat ::RW/SRC/N1.DAT && mcopy -i "$rb" n2.dat ::RW/SRC/N2.DAT &&
 mcopy -i "$rb" secs.bin ::RW/SRC/SECS.BIN && mcopy -i "$rb" frag.bin ::RW/SRC/FRAG.BIN || exit 2
@@ -2316,9 +2153,12 @@ rwimg() { rm -f got.img; mcopy -n -i "$1/hd.img@@$HD_OFFSET" "::RW/$2.IMG" got.i
 # The rw boot: refusals; DOS writes (create, copy, delete, rename,
 # directory) and INT 26h on a --rw W1; host access to it refused
 # (S4); a swap to W2 and back, EJECT and MOUNT again; DIRTY's disk
-# change with a file open to write (refused), then with a buffer of
-# W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3 (it goes
-# to W1, not W2); INT 26h across FRAG.IMG's extents; the
+# changes with a file open to write (refused with no yes, a stale one,
+# one replaced, one reused; with a yes, to W2 and back to W1: they go
+# on, as a floppy's do, DOS's buffers written to W1 first; the file closed
+# with W1 back in gets its size there, and W2 nothing), then with a
+# buffer of W1's directory dirty in DOS, renaming DIRTY.TX2 to DIRTY.TX3
+# (it goes to W1, not W2); INT 26h across FRAG.IMG's extents; the
 # host's writes failing (WF); NW mounted --rw and ejected unwritten;
 # W1 put in by an insertion (at the safe point), with no buffer of
 # DOS's holding one of its sectors after its checks (S5), then
@@ -2372,7 +2212,7 @@ vfd eject a: >c:\o21.txt
 call rc 21
 vfd mount a: c:\rw\w1.img --rw >c:\o22.txt
 dir a: >c:\o23.txt
-dirty a:\dirty.txt C:\RW\W2.IMG >c:\o24.txt
+dirty a:\dirty.txt C:\RW\W2.IMG C:\RW\W1.IMG >c:\o24.txt
 vfd >c:\o25.txt
 vfd mount a: c:\images\frag.img --rw >c:\o26.txt
 call rc 26
@@ -2430,10 +2270,15 @@ check "rw: N1.DAT kept across a swap" cmp -s OUT/N1AGAIN.DAT ../n1.dat
 rc 21 0
 says 23 "N1       DAT     30000"
 says 23 "HELLO    TXT"
-says 24 "open: reason 14 pending 0"
+says 24 "open: reason 14 pending 0 files 0"
+says 24 "stale: reason 14 pending 0 files 0"
+says 24 "replaced: reason 14 pending 0 files 0"
+says 24 "yes: reason 00 pending 0 files 1"
+says 24 "back: reason 00 pending 0 files 1"
+says 24 "reuse: reason 14 pending 0 files 0"
 says 24 "marked 01"
 says 24 "dirty 01"
-says 24 "closed: reason 00 pending 0"
+says 24 "closed: reason 00 pending 0 files 0"
 says 25 "A: is C:\\RW\\W2.IMG"
 rc 26 0
 says 27 "wrote 64"
@@ -2576,7 +2421,15 @@ cd ..
 # insertion: FAULT 16384 reads an image through DOS as the safe point
 # opens it (an on-access scanner), leaving a sector of it in DOS's
 # buffers; a read-only drive's insertion keeps that buffer (BUFS sees
-# it), a --rw drive's drops it after its checks.
+# it), a --rw drive's drops it after its checks.  Files open for
+# writing (HOLD X): INSERT, MOUNT and EJECT ask, with their answer on
+# standard input (n, an empty file: refused; y: they go on, and say
+# so), and EJECT --force does not.  Then, with VFD's writes failing (DRVSTUB
+# over C:), each in RUNDIRTY, with a file open to write on A: and a
+# buffer of A:'s dirty in DOS: an insertion, MOUNT and EJECT are
+# refused (DOS's buffers cannot be written to W2), W2 stays in A:, and
+# neither they, STATUS nor the query (ASK) say the disk changed with
+# files open.
 rd=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET IMAGES/FRAG.IMG read 50) || exit 2
 nwrange=$(python3 "$top/tests/pwplan.py" rw.base.img $HD_OFFSET RW/NW.IMG range) || exit 2
 set -- $rd
@@ -2651,6 +2504,38 @@ fault 0 >nul
 vfd >c:\o43.txt
 vfd unload >c:\o44.txt
 call rc 44
+vfd mount a: c:\rw\w2.img --rw >c:\o45.txt
+hold X a:\stamp1.txt >c:\o46.txt
+vfd insert a: c:\rw\nw.img <c:\rw\no.txt >c:\o47.txt
+call rc 47
+vfd >c:\o48.txt
+vfd insert a: c:\rw\nw.img <c:\rw\empty.txt >c:\o62.txt
+call rc 62
+vfd insert a: c:\rw\nw.img <c:\rw\yes.txt >c:\o63.txt
+call rc 63
+vfd >c:\o64.txt
+vfd mount a: c:\rw\w2.img --rw <c:\rw\no.txt >c:\o49.txt
+call rc 49
+vfd mount a: c:\rw\w2.img --rw <c:\rw\yes.txt >c:\o65.txt
+call rc 65
+vfd eject a: <c:\rw\no.txt >c:\o66.txt
+call rc 66
+vfd eject a: --force >c:\o50.txt
+call rc 50
+vfd mount a: c:\rw\w2.img --rw >c:\o51.txt
+call rc 51
+echo one>a:\dirty1.txt
+echo two>a:\dirty2.txt
+echo three>a:\dirty3.txt
+drvstub on c: >c:\o53.txt
+rundirty a:\dirty1.txt vfd insert a: c:\rw\nw.img --force >c:\o54.txt
+ask a: >c:\o55.txt
+vfd >c:\o56.txt
+rundirty a:\dirty2.txt vfd mount a: c:\rw\nw.img --force >c:\o57.txt
+rundirty a:\dirty3.txt vfd eject a: --force >c:\o58.txt
+vfd >c:\o59.txt
+ask a: >c:\o60.txt
+drvstub off c: >c:\o61.txt
 EOS
 sed -i "s/@V1@/$2/; s/@S1@/$1/; s/@V2@/$5/; s/@S2@/$3/; s/@NWRANGE@/$nwrange/; s/@W1RANGE@/$w1range/" rwconf/steps.txt
 BASE=rw.base.img bootc rwconf
@@ -2710,6 +2595,57 @@ says 41 "A: is C:\\RW\\W1.IMG"
 says 42 "buffers for C: 0"
 says 43 "A: is C:\\RW\\W1.IMG"
 rc 44 0
+# Files open for writing (HOLD X): a change only with a yes, or --force
+says 46 "held"
+q="Change the disk anyway (y/N)?"
+wf="vfd: files are open for writing on the drive"
+cw="A: changed its disk with files open for writing on it"
+rc 47 2
+says 47 "vfd: files are open for writing on A:."
+says 47 "$q"
+says 47 "$wf"
+says 48 "A: is C:\\RW\\W2.IMG"
+rc 62 2
+says 62 "$q"
+says 62 "$wf"
+rc 63 0
+says 63 "$q"
+says 63 "A: is C:\\RW\\NW.IMG"
+says 63 "$cw"
+says 64 "A: is C:\\RW\\NW.IMG"
+says 64 "$cw"
+rc 49 2
+says 49 "$q"
+says 49 "$wf"
+rc 65 0
+says 65 "vfd: $cw"
+says 65 "A: is C:\\RW\\W2.IMG"
+rc 66 2
+says 66 "$wf"
+rc 50 0
+lacks 50 "$q"
+says 50 "vfd: $cw"
+says 50 "A: ejected"
+for k in 47 48 62 49 66; do
+    lacks $k "changed its disk"
+done
+rc 51 0
+says 53 "stub on"
+for k in 54 57 58; do
+    says $k "dirty 0"
+    lacks $k "dirty 00"
+done
+says 54 "vfd: DOS's buffers could not be written to the disk in the drive"
+says 55 "reason 15 pending 0 image 1 files 0"
+says 56 "A: is C:\\RW\\W2.IMG"
+says 56 "A: kept its disk: DOS's buffers could not be written to the disk in the drive"
+says 57 "vfd: a disk error was ignored; nothing was changed"
+says 58 "vfd: a disk error was ignored; nothing was changed"
+says 59 "A: is C:\\RW\\W2.IMG"
+says 60 "image 1 files 0"
+for k in 54 56 57 58 59; do
+    lacks $k "changed its disk"
+done
 dd if=hd.img of=part.img bs=512 skip=$HD_SECTORS 2>/dev/null
 check "rwconf: C: passes fsck.fat" fsck.fat -n part.img >fsck.log 2>&1
 cd ..
@@ -2830,7 +2766,8 @@ cd ..
 
 # The rwboot boot: the rw boot's disk booted again.  W1 has what was
 # written to it.  B: --rw on RWD: the chooser says read-write, and D2,
-# chosen, takes a file; D1 stays as it was.
+# chosen, takes a file; D1 stays as it was.  Then, HOLD X keeping a
+# file open to write on B:, the chooser asks before each change.
 mkdir -p rwboot
 cat > rwboot/steps.txt <<'EOS'
 vfd mount a: c:\rw\w1.img --rw >c:\o1.txt
@@ -2845,6 +2782,19 @@ vfd >c:\o7.txt
 stacks >c:\o9.txt
 vfd unload >c:\o8.txt
 call rc 8
+vfd mount b: c:\rwd --rw >c:\o10.txt
+call rc 10
+vfd insert b: c:\rwd\d2.img >c:\o11.txt
+echo held>b:\held.txt
+hold X b:\held.txt >c:\o12.txt
+fg wait r2 >c:\o13.txt
+vfd >c:\o14.txt
+fg wait r3 >c:\o15.txt
+vfd >c:\o16.txt
+fg wait r4 >c:\o17.txt
+vfd >c:\o18.txt
+vfd unload >c:\o19.txt
+call rc 19
 EOS
 cat > rwboot/keys.txt <<'EOS'
 wait r1
@@ -2852,6 +2802,45 @@ key ctrl-alt-f12
 until VFD B:
 screen s1
 key down ret
+gone VFD B:
+key x
+wait r2
+key ctrl-alt-f12
+until VFD B:
+key up ret
+until Change the disk anyway?
+screen s2
+key esc
+gone Change the disk anyway?
+screen s2b
+key ret
+until Change the disk anyway?
+key n
+gone Change the disk anyway?
+key ret
+until Change the disk anyway?
+key ret
+gone Change the disk anyway?
+key esc
+gone VFD B:
+key x
+wait r3
+key ctrl-alt-f12
+until VFD B:
+key up ret
+until Change the disk anyway?
+key y
+gone VFD B:
+key x
+wait r4
+key ctrl-alt-f12
+until VFD B:
+key down ret
+until Change the disk anyway?
+screen s4
+key esc
+gone Change the disk anyway?
+key esc
 gone VFD B:
 key x
 EOS
@@ -2871,6 +2860,27 @@ stk=$(tr -d '\r' < O9.TXT)
 check "rwboot: VFD's stacks kept room, the chooser's too ($stk)" \
     sh -c "echo '$stk' | awk '/^stacks/ { exit !(\$3 >= 128 && \$5 >= 128 && \$7 >= 128 && \$7 < 512) } END { exit NR == 0 }'"
 rc 8 0
+# A file open for writing on B: (HOLD X): the chooser asks before a
+# change; Esc, N and Enter say no, back to the list; Y yes; the next
+# change asks again.  UNLOAD still refuses.
+rc 10 0
+says 11 "B: is C:\\RWD\\D2.IMG"
+says 12 "held"
+check "rwboot: no question at a change with no file open" sh -c "! grep -q 'anyway' s1"
+check "rwboot: the chooser asks, files open" \
+    sh -c "grep -q 'Files are open for writing on' s2 && grep -q 'Change the disk anyway?' s2 && grep -q 'Y yes      N, Esc, Enter no' s2"
+check "rwboot: Esc, back to the list" sh -c "grep -q 'VFD B:' s2b && ! grep -q 'anyway' s2b"
+for k in 13 15 17; do
+    says $k "key 2D"
+    says $k "screen kept"
+done
+says 14 "B: is C:\\RWD\\D2.IMG"
+lacks 14 "changed its disk"
+says 16 "B: is C:\\RWD\\D1.IMG"
+says 16 "B: changed its disk with files open for writing on it"
+check "rwboot: the next change asks again" grep -q 'Change the disk anyway?' s4
+says 18 "B: is C:\\RWD\\D1.IMG"
+rc 19 2
 rm -f got.img
 mcopy -n -i "hd.img@@$HD_OFFSET" ::RWD/D2.IMG got.img
 rm -f n2got.dat
@@ -3336,6 +3346,77 @@ rm -f part.img
 cd ..
 
 # ------------------------------------------------------------------
+# VFDBENCH (M8's measuring tool; the review's F3): a real run on VFD's
+# A:; /CALC's report for counts a run could meet, its arithmetic in 48
+# bits checked against Python's: a run that crosses midnight (the tick
+# count back to 0 after 1800B0h), 65535 passes of 65535 sectors in a
+# tick and in almost a day, no time at all; pass counts it refuses.
+# (F4) Run with 8K free (LOWMEM): not enough memory for its buffer;
+# with 40K, it runs.  A drive DOS does not have; a DPB saying 1024-byte
+# sectors (FAULT 32768): refused.
+
+bench_line() {  # sectors passes start stop: the line VFDBENCH prints
+    python3 - "$@" <<'EOS'
+import sys
+t, p, a, b = map(int, sys.argv[1:])
+e = (b - a) % 2**32
+if b < a:
+    e = (e + 0x1800B0) % 2**32
+e = e or 1
+ten = e * 100 // 182
+print("?: %d sectors, %d %s, %d ticks (%d.%d s), %d KB/s"
+      % (t, p, "pass" if p == 1 else "passes", e, ten // 10, ten % 10,
+         t * p * 91 // (10 * e)))
+EOS
+}
+calcs="2880:1:100:123 2880:1:1572992:16 65535:65535:0:1 65535:65535:0:1573039 1440:1:5:5 1:1:4294967295:0"
+mkdir -p bench
+{
+    printf '%s\n' 'vfd mount a: c:\images\disk1.img >c:\o1.txt' 'vfdbench a: 2 >c:\o2.txt' 'call rc 2'
+    n=3
+    for c in $calcs; do
+        printf '%s\n' "vfdbench /calc $(echo $c | tr : ' ') >c:\\o$n.txt" "call rc $n"
+        n=$((n + 1))
+    done
+    for bad in 'a: 0' 'a: 65536' 'a: 5x' 'a: 99999999999' 'a: 1 2' '/calc 1 1 0 4294967296'; do
+        printf '%s\n' "vfdbench $bad >c:\\o$n.txt" "call rc $n"
+        n=$((n + 1))
+    done
+    printf '%s\n' 'lowmem 8 c:\vfdbench.com a: >c:\o30.txt' 'call rc 30' \
+        'lowmem 40 c:\vfdbench.com a: >c:\o31.txt' 'call rc 31' \
+        'vfdbench q: >c:\o32.txt' 'call rc 32' \
+        'fault 32768 >c:\o33.txt' 'vfdbench a: >c:\o34.txt' 'call rc 34' \
+        'fault 0 >nul' 'vfdbench a: >c:\o35.txt' 'call rc 35'
+} > bench/steps.txt
+bootc bench
+cd bench || exit 2
+rc 2 0
+says 2 "A: 2880 sectors, 2 passes, "
+n=3
+for c in $calcs; do
+    rc $n 0
+    says $n "$(bench_line $(echo $c | tr : ' '))"
+    n=$((n + 1))
+done
+for bad in 1 2 3 4 5 6; do
+    rc $n 1
+    says $n "usage: VFDBENCH"
+    n=$((n + 1))
+done
+rc 30 2
+says 30 "error: not enough memory"
+rc 31 0
+says 31 "A: 2880 sectors, 1 pass, "
+rc 32 2
+says 32 "error: Q: is not a drive DOS has"
+says 33 "fault 32768"
+rc 34 2
+says 34 "error: A: has 1024-byte sectors (VFDBENCH reads 512-byte ones)"
+rc 35 0
+says 35 "A: 2880 sectors, 1 pass, "
+cd ..
+
+# ------------------------------------------------------------------
 # Damaged chains in the host's FAT (F2), on a FAT12 and a FAT16 second
 # disk: a 360K image, each copy with its chain damaged (tests/fatpoke.py)
 # in a way DOS reading the file would not notice, or would follow just
@@ -3487,10 +3568,4 @@ cd ..
 
 # ------------------------------------------------------------------
 
-echo "$pass passed, $fail failed"
-if [ "$fail" -ne 0 ] || [ "${KEEP:-0}" = 1 ]; then
-    echo "work directory: $work"
-else
-    rm -rf "$work"
-fi
-[ "$fail" -eq 0 ]
+finish

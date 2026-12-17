@@ -27,6 +27,8 @@ line at a time:
                    chooser's selected line), else " |", then the text
                    (CP437's lines and arrows as + = | ^ v)
     sleep SECONDS
+    monitor CMD    one of QEMU's human monitor commands, as "change fd0
+                   PATH raw" to put another disk in a floppy drive
 
 Writes OUTDIR/keys.ok when the script is done; on a timeout it writes
 the reason to OUTDIR/keys.err.  Exits when QEMU does.
@@ -168,6 +170,10 @@ def main():
             BASE[0] = int(args[0], 16)
         elif op == "sleep":
             time.sleep(float(args[0]))
+        elif op == "monitor":
+            out = mon.cmd(" ".join(args))
+            if out and out.strip():
+                fail(outdir, "monitor: " + out.strip())
         else:
             fail(outdir, "unknown: " + line)
     open(os.path.join(outdir, "keys.ok"), "w").close()
