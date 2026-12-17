@@ -9,7 +9,8 @@ design.md's table of open questions.
 **Only part of it has been done** (on phaistos: see "Results"). M8's
 software is done and verified in emulators; M8's acceptance, and the
 MVP's, need this procedure followed and its results recorded (the
-primary acceptance test, a Sierra multi-disk installer, is step 5).
+primary acceptance test, a Sierra multi-disk installer, is step 5:
+Silpheed's, step 4, is one; issue #1 asks for it on nanite).
 Until then neither is complete, in the issue's milestones or in any
 release's notes.
 
@@ -26,8 +27,9 @@ On the machine's C: (CF), in `C:\VFD`:
   one 360K), copies;
 - `C:\VFD\SILPH\`: working copies of Silpheed's two disks (the ones
   `tests/silpheed.sh` checks the hashes of);
-- a Sierra multi-disk installer's images, copies, in a directory of
-  their own (`C:\VFD\SIERRA\`).
+- for step 5, Silpheed's disks serve (Sierra's own two-disk
+  installer); another Sierra multi-disk installer's images, copies, in
+  a directory of their own (`C:\VFD\SIERRA\`), if there is one.
 
 ## 1. The machine as VFD sees it
 
@@ -109,7 +111,9 @@ The same as `tests/silpheed.sh`, by hand:
 ## 5. A Sierra multi-disk installer (writes, working copies)
 
 The primary acceptance (issue #1): an unmodified multi-disk text-mode
-installer, from VFD's A:, with the hotkey for each disk.
+installer, from VFD's A:, with the hotkey for each disk, on nanite.
+Silpheed's install (step 4) is one: a Sierra installer, two disks, its
+disk 2 chosen with the hotkey. Another, if there is one, the same way:
 
 1. `VFDTRACE ON`. `VFD MOUNT A: C:\VFD\SIERRA` (add `--rw` if the
    installer writes to its disk, as Silpheed's does).
@@ -149,5 +153,5 @@ installer, from VFD's A:, with the hotkey for each disk.
 | 3.4 graphics mode | | | | |
 | 4 Silpheed install, game | phaistos | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
 | 4 Silpheed 3½ trace | | | | |
-| 5 Sierra installer | | | | |
+| 5 Sierra installer | phaistos | GR-DOS 4.0 | Silpheed's (step 4): passed. Not yet on nanite; VFDTRACE's direct INT 13h count not recorded | 2026-12-16 |
 | 6 caches | | | | |
