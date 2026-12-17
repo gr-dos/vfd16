@@ -385,9 +385,12 @@ hotkey's repeats let through once the modifiers change (the review).
 
 Not tested here: the legacy buffer (480h and 482h both 0: SeaBIOS uses
 them, so it cannot be emulated), physical lights and Insert's toggle
-(SeaBIOS leaves it alone; M8, on hardware); the 83-key fallback (F10) and F11/F12's warning,
-which need a BIOS that reports no enhanced keyboard (M8, on an XT);
-modes 0, 2; 43 rows (EGA).
+(SeaBIOS leaves it alone; M8, on hardware); modes 0, 2; 43 rows (EGA).
+The F10 default and F11/F12's note, with a BIOS that reports no
+enhanced keyboard, are tested since M8's hardware (phaistos's BIOS
+reports none with a keyboard that has F12): KBFLAG 0 clears the flag,
+MOUNT then says Ctrl+Alt+F10, `VFD HOTKEY Ctrl+Alt+F11` sets it with
+the note (status 0), Ctrl+Alt+F10 without; KBFLAG 1 puts it back.
 
 ### M7: read-write (in CI now)
 

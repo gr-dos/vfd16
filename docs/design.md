@@ -1068,7 +1068,9 @@ M6 (*verified* in QEMU):
   restarts the machine), two keys, a modifier twice. The modifiers
   must be down **exactly**: with Ctrl+Shift+F5 the hotkey,
   Ctrl+Alt+Shift+F5 goes to the program. F11 or F12 with a BIOS that
-  reports no enhanced keyboard is set, with a warning. The setting
+  reports no enhanced keyboard is set, with a note to fall back to
+  Ctrl+Alt+F10 if it does nothing: such BIOSes are common with
+  keyboards that send F11 and F12 (phaistos, docs/hardware.md). The setting
   lives in the resident copy, so it lasts until UNLOAD; a
   `VFD HOTKEY` line after the first MOUNT in AUTOEXEC.BAT makes it
   permanent. Conflicts to avoid: KEYB's Ctrl+Alt+F1 and F2 (layout

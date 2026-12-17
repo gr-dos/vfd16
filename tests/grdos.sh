@@ -24,7 +24,7 @@
 # Usage: tests/grdos.sh [path/to/vfd.com [build-dir]]
 #   build-dir holds mbr.bin and the helpers (wrtest, hold, hostop,
 #   bios13, rdsecs, fault, dosdump, bufs, midswap, vfdx, fg, kbspy, dirty,
-#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty, lowmem) and the tools vfdtrace and vfdbench, as .com files (default:
+#   wrsecs, wfail, drvstub, wbcache, pwrite, stacks, ask, rundirty, lowmem, kbflag) and the tools vfdtrace and vfdbench, as .com files (default:
 #   build).
 # Environment: QEMU (default qemu-system-i386), DOSBOX (default dosbox-x;
 #              "none" skips the 8086 boot), KEEP=1 to keep the work
@@ -48,7 +48,7 @@ done
 for f in "$com" "$mbr" "$bld/wrtest.com" "$bld/hold.com" "$bld/hostop.com" \
          "$bld/bios13.com" "$bld/rdsecs.com" "$bld/fault.com" "$bld/dosdump.com" "$bld/bufs.com" "$bld/midswap.com" "$bld/vfdx.com" "$bld/fg.com" "$bld/kbspy.com" \
          "$bld/dirty.com" "$bld/wrsecs.com" "$bld/wfail.com" "$bld/drvstub.com" "$bld/wbcache.com" \
-         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/lowmem.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
+         "$bld/pwrite.com" "$bld/stacks.com" "$bld/ask.com" "$bld/rundirty.com" "$bld/lowmem.com" "$bld/kbflag.com" "$bld/vfdtrace.com" "$bld/vfdbench.com"; do
     [ -f "$f" ] || { echo "$f not found" >&2; exit 2; }
 done
 
@@ -309,7 +309,7 @@ printf '@echo off\r\npath c:\\\r\nif not exist c:\\noshare.flg share\r\ncall ste
 printf 'FILES=30\r\n' > config.sys
 mcopy -o -i "$hdp" "$com" ::VFD.COM || exit 2
 for h in wrtest hold hostop bios13 rdsecs fault dosdump bufs midswap vfdx fg kbspy vfdtrace vfdbench \
-         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty lowmem; do
+         dirty wrsecs wfail drvstub wbcache pwrite stacks ask rundirty lowmem kbflag; do
     mcopy -o -i "$hdp" "$bld/$h.com" "::$(echo $h | tr a-z A-Z).COM" || exit 2
 done
 mcopy -o -i "$hdp" config.sys rc.bat steps.bat autoexec.bat off.com :: || exit 2
@@ -1843,6 +1843,13 @@ fg bda m1 m1 >c:\o21.txt
 fg bda r1 r50 >c:\o22.txt
 vfd unload >c:\o23.txt
 call rc 23
+kbflag 0 >c:\o47.txt
+vfd mount a: c:\hk >c:\o48.txt
+vfd hotkey ctrl+alt+f11 >c:\o49.txt
+call rc 49
+vfd hotkey ctrl+alt+f10 >c:\o50.txt
+vfd unload >nul
+kbflag 1 >c:\o51.txt
 EOS
 cat > hotkey/keys.txt <<'EOS'
 # w1: the old hotkey goes to the program
@@ -2014,6 +2021,17 @@ for k in 20 21 22; do
     says $k "toggles kept"
 done
 rc 23 0
+# a BIOS that reports no enhanced keyboard (phaistos's, with one that
+# has F12): F10 the default; F11 or F12 set, with the way back
+says 47 "kbflag 0"
+says 48 "A: chooses from 'C:\\HK': 3 images, Ctrl+Alt+F10"
+rc 49 0
+says 49 "vfd: the BIOS reports no enhanced keyboard, but many send F11 and F12 anyway:"
+says 49 "     if this hotkey does nothing, choose one without them (Ctrl+Alt+F10)"
+says 49 "hotkey Ctrl+Alt+F11"
+lacks 50 "enhanced keyboard"
+says 50 "hotkey Ctrl+Alt+F10"
+says 51 "kbflag 1"
 cd ..
 
 # ------------------------------------------------------------------

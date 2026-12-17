@@ -189,8 +189,10 @@ least, so that ordinary typing is never taken, and one of **F1–F12**,
 modifiers must be down exactly as given. There is only ever one
 hotkey; the old one goes back to programs. Avoid KEYB's Ctrl+Alt+F1
 and F2, and keys the program itself uses; F11 and F12 need an
-enhanced (101-key) keyboard, and the default is Ctrl+Alt+F10 on one
-without.
+enhanced (101-key) keyboard, and the default is Ctrl+Alt+F10 when the
+BIOS reports none. Many BIOSes don't report one that is there: if your
+keyboard has F12, `VFD HOTKEY Ctrl+Alt+F12` may work anyway (VFD
+says to go back to F10 if it does nothing).
 
 ### Changing disks
 
@@ -385,10 +387,11 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
   `tests/drvstub.asm`, `tests/wbcache.asm`, `tests/pwrite.asm`,
   `tests/stacks.asm`, `tests/xlink.py`, `tests/pwplan.py`: M7's test
   helpers for writable mounts (see each file's header)
-- `tests/ask.asm`, `tests/rundirty.asm`, `tests/lowmem.asm`: test
-  helpers that print VFD's query for a drive, run a command while a
-  file is open to write and a buffer of DOS's is dirty, and run a
-  program with little memory free
+- `tests/ask.asm`, `tests/rundirty.asm`, `tests/lowmem.asm`,
+  `tests/kbflag.asm`: test helpers that print VFD's query for a drive,
+  run a command while a file is open to write and a buffer of DOS's is
+  dirty, run a program with little memory free, and clear or set the
+  BIOS's "enhanced keyboard" flag
 - `tests/mbr.asm`: the tests' master boot record (from
   [fdimg16](https://github.com/gr-dos/fdimg16))
 - `docs/`: the design, license audit, memory and test plan

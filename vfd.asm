@@ -5850,7 +5850,8 @@ m_ctrl:    db 'Ctrl+', 0
 m_alt:     db 'Alt+', 0
 m_shift:   db 'Shift+', 0
 m_hotis:   db 'hotkey ', 0
-m_nof12:   db 'warning: the BIOS reports no enhanced keyboard, the only kind with F11 and F12', 13, 10, 0
+m_nof12:   db 'the BIOS reports no enhanced keyboard, but many send F11 and F12 anyway:', 13, 10
+           db '     if this hotkey does nothing, choose one without them (Ctrl+Alt+F10)', 13, 10, 0
 m_hkbad:   db 'not a hotkey (Ctrl, Alt, Shift and one of F1-F12, A-Z, 0-9, joined by +):', 0
 m_hkmod:   db 'a hotkey needs Ctrl or Alt, or it would take ordinary typing:', 0
 s_ctrlw:   db 'CTRL', 0

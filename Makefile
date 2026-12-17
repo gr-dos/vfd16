@@ -14,7 +14,7 @@ HELPERS = build/mbr.bin build/wrtest.com build/hold.com build/hostop.com \
           build/kbspy.com build/dirty.com build/wrsecs.com build/wfail.com \
           build/drvstub.com build/wbcache.com build/pwrite.com \
           build/stacks.com build/ask.com build/rundirty.com \
-          build/lowmem.com
+          build/lowmem.com build/kbflag.com
 
 TOOLS = build/vfdtrace.com build/vfdbench.com
 
