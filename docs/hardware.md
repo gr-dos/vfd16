@@ -50,7 +50,9 @@ On the machine's C: (CF), in `C:\VFD`:
 5. `VFD`: **record** the line ("A: is ..., N sectors in E extents on
    C:"). E is how fragmented the copy is on the CF; for each image
    used below, record E (design.md: the 64-extent cap).
-6. `MEM /C` again: VFD's size should be 14,496 bytes. **Record** it.
+6. `MEM /C` again: VFD's size should be 14,512 bytes, its 14,496 and
+   the block's 16-byte header (`MEM /PROGRAM` shows `0038A0`, 14,496,
+   without it). **Record** it.
 
 ## 2. Speed
 
@@ -145,7 +147,7 @@ disk 2 chosen with the hotkey. Another, if there is one, the same way:
 | 1.3 A: taken (phantom?) | phaistos (V20), floppy drives disabled | GR-DOS 4.0 | MOUNT works | 2026-12-16 |
 | 1.4 DIR, COPY, FC | | | | |
 | 1.5 extents of each image | | | | |
-| 1.6 VFD's size (MEM) | | | | |
+| 1.6 VFD's size (MEM) | nanite | GR-DOS 4.0 | `MEM /C`: 14,512, as in QEMU (14,496 and the 16-byte header) | 2026-12-16 |
 | 2 VFDBENCH A:, C:, B: | | | | |
 | 3.1 chooser at the prompt | | | | |
 | 3.2 XT hotkey | | | | |

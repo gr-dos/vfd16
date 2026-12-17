@@ -5,7 +5,8 @@
 `VFD.COM` stays resident in **14,496 bytes** of conventional memory,
 serving up to two drives, with the chooser. GR-DOS's `MEM /PROGRAM` shows `VFD  0038A0
 Program`, and the CI test checks that line against the size VFD
-reports. It allocates no EMS, XMS or upper memory, frees its
+reports; `MEM /C` shows 14,512, the block's 16-byte header with it
+(the same in QEMU and on nanite). It allocates no EMS, XMS or upper memory, frees its
 environment and closes its standard handles before going resident. It
 keeps one handle and one SFT entry (`FILES=`) for each mounted image.
 `VFD UNLOAD` frees all of it.
