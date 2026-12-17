@@ -33,7 +33,8 @@ On the machine's C: (CF), in `C:\VFD`:
 1. `VER`, and `MEM /C` (DOS 4 or later) or `CHKDSK` (earlier): the DOS
    and free memory. **Record** both.
 2. `SHARE`. If the DOS has none, or it will not load, MOUNT is refused
-   ("needs SHARE"): **record** that, and stop (design.md, D9).
+   ("file sharing is not enforced: load SHARE first"): **record** that,
+   and stop (design.md, D9).
 3. `VFD MOUNT A: C:\VFD\IMG\DISK1.IMG`. On a machine with no floppy
    drive A: is a phantom and VFD takes it without `--replace`.
    **Record** what it says. If it is refused as a real floppy drive,
