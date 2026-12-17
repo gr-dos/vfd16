@@ -136,18 +136,18 @@ installer, from VFD's A:, with the hotkey for each disk.
 | Step | Machine | DOS | Result | Date |
 |---|---|---|---|---|
 | 1.1 DOS, free memory | | | | |
-| 1.2 SHARE | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | MOUNT refused until SHARE was loaded ("load SHARE first"), as designed; works once it is | 2026-12-16 |
-| 1.3 A: taken (phantom?) | phaistos, floppy drives disabled | 4.0x (`--rw` worked; `VER` not recorded) | MOUNT works | 2026-12-16 |
+| 1.2 SHARE | phaistos | GR-DOS 4.0 | MOUNT refused until SHARE was loaded ("load SHARE first"), as designed; works once it is | 2026-12-16 |
+| 1.3 A: taken (phantom?) | phaistos, floppy drives disabled | GR-DOS 4.0 | MOUNT works | 2026-12-16 |
 | 1.4 DIR, COPY, FC | | | | |
 | 1.5 extents of each image | | | | |
 | 1.6 VFD's size (MEM) | | | | |
 | 2 VFDBENCH A:, C:, B: | | | | |
 | 3.1 chooser at the prompt | | | | |
 | 3.2 XT hotkey | | | | |
-| 3.x default hotkey | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); Ctrl+Alt+F12 not tried with `VFD HOTKEY`; byte at 40:96 not recorded | 2026-12-16 |
+| 3.x default hotkey | phaistos | GR-DOS 4.0 | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); Ctrl+Alt+F12 not tried with `VFD HOTKEY`; byte at 40:96 not recorded | 2026-12-16 |
 | 3.3 lock lights | | | | |
 | 3.4 graphics mode | | | | |
-| 4 Silpheed install, game | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
+| 4 Silpheed install, game | phaistos | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
 | 4 Silpheed 3½ trace | | | | |
 | 5 Sierra installer | | | | |
 | 6 caches | | | | |
