@@ -336,7 +336,13 @@ As in [hello16](https://github.com/gr-dos/hello16#conventions):
 - **`VERSION`** holds the version, MS-DOS style (`0.01`, `0.02`, ...),
   printed by `--version`.
 
-There is no release workflow yet. Packaging for GR-DOS is post-MVP.
+- **Releases.** `.github/workflows/release.yml` runs on every push to
+  `main`. If `VERSION` names a version with no tag yet, it builds and
+  tests that commit, tags it `v<VERSION>` and publishes a release with
+  `vfd.com`, `vfdtrace.com`, `vfdbench.com` and their `SHA256SUMS`. So
+  to release, raise `VERSION` in a pull request. GR-DOS's full
+  distribution picks up `vfd.com` from the release through its
+  `dist16` (gr-dos/gr-dos, `docs/dist16.md`), pinned in its lock.
 
 ## Files
 
@@ -400,6 +406,8 @@ There is no release workflow yet. Packaging for GR-DOS is post-MVP.
 - `docs/`: the design, license audit, memory and test plan
 - `.github/workflows/ci.yml`: build and test on PRs and pushes to
   `main`
+- `.github/workflows/release.yml`: on a push to `main` with a new
+  `VERSION`, build, test, tag and publish the release
 
 ## License
 
