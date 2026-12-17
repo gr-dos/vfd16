@@ -155,5 +155,5 @@ disk 2 chosen with the hotkey. Another, if there is one, the same way:
 | 4 Silpheed install, game | phaistos (V20) | GR-DOS 4.0 | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
 | 4 Silpheed 3½ trace | | | | |
 | 5 Sierra installer | phaistos (V20) | GR-DOS 4.0 | Silpheed's (step 4): passed. VFDTRACE's direct INT 13h count not recorded | 2026-12-16 |
-| 5 Sierra installer | nanite | not recorded | Silpheed's (step 4): the install works. The game, the disk change's details and VFDTRACE's direct INT 13h count not recorded | 2026-12-17 |
+| 5 Sierra installer | nanite | not recorded | Silpheed's (step 4): the install works. The game, the disk change's details and VFDTRACE's direct INT 13h count not recorded | 2026-12-16 |
 | 6 caches | | | | |
