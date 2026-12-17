@@ -1,0 +1,94 @@
+name: release
+
+# main only changes by merging a PR, so a push to main is a merge.
+# If VERSION names a version without a tag, build and test that merge
+# commit, tag it v<VERSION> and publish a release with vfd.com (the
+# program GR-DOS's dist16 ships), the tools VFDTRACE and VFDBENCH, and
+# their SHA-256 sums attached.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    # bash -eo pipefail, so no step can hide a failure in a pipeline.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check version
+        id: version
+        run: |
+          version=$(cat VERSION)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "releasing v$version"
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # tests/grdos.sh downloads the GR-DOS release it boots, checked by
+      # SHA-256; it is cached per version of the script, as in ci.yml.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.version.outputs.new == 'true'
+        with:
+          path: build/grdos
+          key: grdos-${{ hashFiles('tests/grdos.sh') }}
+
+      - name: Install NASM, QEMU, DOSBox-X and the FAT tools
+        if: steps.version.outputs.new == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm qemu-system-x86 dosbox-x mtools dosfstools
+
+      # dist16 takes a .com of at most 65,280 bytes (one segment less
+      # the PSP); VFD --version must print VERSION's version.
+      - name: Build and test
+        if: steps.version.outputs.new == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          make
+          make test
+          size=$(stat -c %s vfd.com)
+          [ "$size" -le 65280 ] || { echo "vfd.com is $size bytes, over 65,280" >&2; exit 1; }
+          grep -aq "vfd (vfd16) $VERSION" vfd.com || { echo "vfd.com does not say vfd (vfd16) $VERSION" >&2; exit 1; }
+          mkdir dist
+          cp vfd.com build/vfdtrace.com build/vfdbench.com dist/
+          (cd dist && sha256sum vfd.com vfdtrace.com vfdbench.com > SHA256SUMS)
+
+      - name: Create release
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            echo "Built and tested from $GITHUB_SHA."
+            echo
+            echo '- `vfd.com`: VFD, the virtual floppy drive (GR-DOS ships it as `VFD.COM`)'
+            echo '- `vfdtrace.com`, `vfdbench.com`: the trace and benchmark tools'
+            echo
+            echo 'SHA-256:'
+            echo
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "v$VERSION" dist/vfd.com dist/vfdtrace.com dist/vfdbench.com dist/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --notes-file notes.md
