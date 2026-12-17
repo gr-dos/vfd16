@@ -6,11 +6,12 @@ there is one. Each step says what to record; put the results in the
 "Results" table at the end, and the answers to the open questions in
 design.md's table of open questions.
 
-**None of it has been done yet.** M8's software is done and verified
-in emulators; M8's acceptance, and the MVP's, need this procedure
-followed and its results recorded (the primary acceptance test, a
-Sierra multi-disk installer, is step 5). Until then neither is
-complete, in the issue's milestones or in any release's notes.
+**Only part of it has been done** (on phaistos: see "Results"). M8's
+software is done and verified in emulators; M8's acceptance, and the
+MVP's, need this procedure followed and its results recorded (the
+primary acceptance test, a Sierra multi-disk installer, is step 5).
+Until then neither is complete, in the issue's milestones or in any
+release's notes.
 
 Everything here is read-only for the host except the steps marked
 **writes**, which use working copies. Keep the originals elsewhere.
@@ -135,17 +136,18 @@ installer, from VFD's A:, with the hotkey for each disk.
 | Step | Machine | DOS | Result | Date |
 |---|---|---|---|---|
 | 1.1 DOS, free memory | | | | |
-| 1.2 SHARE | | | | |
-| 1.3 A: taken (phantom?) | | | | |
+| 1.2 SHARE | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | MOUNT refused until SHARE was loaded ("load SHARE first"), as designed; works once it is | 2026-12-16 |
+| 1.3 A: taken (phantom?) | phaistos, floppy drives disabled | 4.0x (`--rw` worked; `VER` not recorded) | MOUNT works | 2026-12-16 |
 | 1.4 DIR, COPY, FC | | | | |
 | 1.5 extents of each image | | | | |
 | 1.6 VFD's size (MEM) | | | | |
 | 2 VFDBENCH A:, C:, B: | | | | |
 | 3.1 chooser at the prompt | | | | |
 | 3.2 XT hotkey | | | | |
+| 3.x default hotkey | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | Ctrl+Alt+F10 (the keyboard has F12, but the BIOS does not report an enhanced keyboard, so VFD chose F10); Ctrl+Alt+F12 not tried with `VFD HOTKEY`; byte at 40:96 not recorded | 2026-12-16 |
 | 3.3 lock lights | | | | |
 | 3.4 graphics mode | | | | |
-| 4 Silpheed install, game | | | | |
+| 4 Silpheed install, game | phaistos | 4.0x (`--rw` worked; `VER` not recorded) | With `--rw`: the chooser's disk 2, its open-files question answered Y; the install finishes, `VFD` reports the change with files open, the game plays. Without `--rw` the install fails (it writes RESOURCE.CFG to disk 1: expected). Working copies not yet checked on a PC (4.5) | 2026-12-16 |
 | 4 Silpheed 3½ trace | | | | |
 | 5 Sierra installer | | | | |
 | 6 caches | | | | |
